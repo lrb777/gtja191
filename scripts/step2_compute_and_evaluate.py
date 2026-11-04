@@ -1,19 +1,24 @@
 # coding=utf-8
 """
-Step2: 191因子计算 + 三段三频IC分析（优化版v2）
+Step2: 191因子计算 + 三段两频IC分析（5日、10日）
 
 优化：
-1. 预计算前瞻收益排名（所有因子共享，只算一次）
-2. 用pandas rank向量化替代逐日argsort循环
-3. 每个频率只算一次IC，再按时间段切分统计（9次→3次）
+1. 从真实报价预计算前瞻收益（所有因子共享）
+2. 在因子和收益的共同有限样本上使用并列平均排名
+3. 每个频率只算一次IC，再按时间段切分统计（6次→2次）
 """
 import sys, os, time, warnings, json
+from pathlib import Path
 warnings.filterwarnings('ignore')
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import numpy as np
 import pandas as pd
-from config.settings import DATA_PROCESSED, OUTPUT
+from config.settings import DATA_PROCESSED, OUTPUT, PREDICTION_HORIZONS
+from src.data.panel_utils import build_forward_returns, daily_rank_ic, evaluation_masks
+from src.execution import ComputingBackend, backend_arguments
+from src.data.result_store import ResultStore
+from src.data.run_resume import run_signature, load_resume
 
 from src.factors.alpha_001_050 import *
 from src.factors.alpha_051_100 import *
@@ -29,45 +34,8 @@ def get_all_alpha_funcs():
     return funcs
 
 
-def precompute_ret_ranks(fwd_ret):
-    """预计算前瞻收益的逐日截面排名和去中心化值（所有因子共享）"""
-    T, N = fwd_ret.shape
-    r_df = pd.DataFrame(fwd_ret)
-    r_rank = r_df.rank(axis=1).values.astype(np.float64)
-    
-    mask = ~np.isnan(fwd_ret)
-    r_rank = np.where(mask, r_rank, 0.0)
-    
-    n_valid = mask.sum(axis=1)
-    r_mean = r_rank.sum(axis=1) / np.maximum(n_valid, 1)
-    r_centered = r_rank - r_mean[:, None]
-    r_centered = np.where(mask, r_centered, 0.0)
-    r_norm = np.sqrt((r_centered ** 2).sum(axis=1))
-    
-    valid_day = (n_valid >= 20) & (r_norm > 0)
-    return r_centered, r_norm, valid_day
 
 
-def fast_rank_ic(factor, r_centered, r_norm, valid_day):
-    """用预计算的收益排名，向量化计算每日IC"""
-    T, N = factor.shape
-    
-    f_df = pd.DataFrame(factor)
-    f_rank = f_df.rank(axis=1).values.astype(np.float64)
-    
-    mask = ~np.isnan(factor) & (r_norm > 0)[:, None]
-    f_rank = np.where(mask, f_rank, 0.0)
-    
-    n_valid = mask.sum(axis=1)
-    f_mean = f_rank.sum(axis=1) / np.maximum(n_valid, 1)
-    f_centered = f_rank - f_mean[:, None]
-    f_centered = np.where(mask, f_centered, 0.0)
-    f_norm = np.sqrt((f_centered ** 2).sum(axis=1))
-    
-    num = (f_centered * r_centered).sum(axis=1)
-    den = f_norm * r_norm
-    ic = np.where(valid_day & (den > 0), num / np.where(den > 0, den, 1), np.nan)
-    return ic[~np.isnan(ic)]
 
 
 def compute_ic_stats(ic_arr):
@@ -89,6 +57,18 @@ def compute_ic_stats(ic_arr):
 
 
 def main():
+    args = backend_arguments('191因子计算与5日/10日IC分析')
+    backend = ComputingBackend(args.backend, args.device)
+    print('计算后端: ' + json.dumps(backend.describe(), ensure_ascii=False), flush=True)
+    output = Path(args.output_dir).expanduser().resolve() if getattr(args, 'output_dir', None) else OUTPUT
+    all_funcs = get_all_alpha_funcs()
+    metadata = run_signature('step2', DATA_PROCESSED, PREDICTION_HORIZONS, backend, all_funcs)
+    resume_path = getattr(args, 'resume', None)
+    restored = load_resume(resume_path, metadata, all_funcs)
+    metadata['resumed_from'] = str(resume_path) if resume_path else None
+    store = ResultStore(output, 'step2', metadata)
+    if restored:
+        print(f'恢复已完成因子: {len(restored)} 个，跳过重复计算。', flush=True)
     print("加载面板数据...", flush=True)
     panel = np.load(DATA_PROCESSED / "panel.npz")
     dates = np.load(DATA_PROCESSED / "dates.npy", allow_pickle=True)
@@ -96,25 +76,18 @@ def main():
     print(f"  T={T}, N={N}", flush=True)
 
     data = {k: panel[k] for k in panel.files}
-    close = data["close"]
+    if run_signature('step2', DATA_PROCESSED, PREDICTION_HORIZONS, backend, all_funcs)['fingerprint'] != metadata['fingerprint']:
+        raise RuntimeError('面板在加载期间发生变化，请停止其他写入后重新运行。')
+    seg_masks = evaluation_masks(dates)
 
-    date_arr = pd.to_datetime(dates)
-    seg1_mask = (date_arr < pd.Timestamp("2021-01-01"))
-    seg2_mask = (date_arr >= pd.Timestamp("2021-01-01"))
-    all_mask = np.ones(T, dtype=bool)
-
-    horizons = [2, 5, 10]
-    print("预计算前瞻收益排名...", flush=True)
-    ret_ranks = {}
+    horizons = PREDICTION_HORIZONS
+    print("预计算真实报价前瞻收益（t+1开盘 -> t+h收盘）...", flush=True)
+    fwd_rets = {}
     for h in horizons:
-        fr = np.full_like(close, np.nan)
-        fr[:-h] = close[h:] / close[:-h] - 1
-        r_c, r_n, v_d = precompute_ret_ranks(fr)
-        ret_ranks[h] = (r_c, r_n, v_d)
+        fwd_rets[h] = build_forward_returns(data, h, dates=dates)
         print(f"  h={h} done", flush=True)
 
     print("\n计算191因子 + IC...", flush=True)
-    all_funcs = get_all_alpha_funcs()
     print(f"  共 {len(all_funcs)} 个因子", flush=True)
 
     results = {}
@@ -123,35 +96,50 @@ def main():
     t_start = time.time()
 
     for i, (name, func) in enumerate(all_funcs.items()):
+        if name in restored:
+            record = restored[name]
+            results[name] = record['stats']
+            n_ok += record['status'] == 'ok'
+            n_fail += record['status'] != 'ok'
+            store.save_factor(name, record['stats'], status=record['status'], error=record.get('error'))
+            continue
         t0 = time.time()
+        status, error, fatal_error = 'ok', None, None
         try:
-            factor = func(**data)
+            factor = backend.factor(func, data)
             dt_factor = time.time() - t0
 
             if factor.shape != (T, N) or np.all(np.isnan(factor)):
                 results[name] = {}
                 n_fail += 1
-                continue
-
-            results[name] = {}
-            for h in horizons:
-                r_c, r_n, v_d = ret_ranks[h]
-                ic_arr = fast_rank_ic_with_mask(factor, r_c, r_n, v_d)
-                
-                for seg_name, seg_mask in [('2015-2020', seg1_mask), ('2021-2026', seg2_mask), ('full', all_mask)]:
-                    seg_ic = ic_arr[seg_mask]
-                    seg_ic = seg_ic[~np.isnan(seg_ic)]
-                    key = f"{seg_name}_h{h}"
-                    results[name][key] = compute_ic_stats(seg_ic)
-
-            n_ok += 1
+                status, error = 'invalid', '因子形状错误或全部为NaN'
+                print(f'  SKIP: {name} {error}', flush=True)
+            else:
+                results[name] = {}
+                for h in horizons:
+                    ic_arr = backend.daily_rank_ic(factor, fwd_rets[h])
+                    for seg_name, seg_mask in seg_masks.items():
+                        seg_ic = ic_arr[seg_mask]
+                        seg_ic = seg_ic[np.isfinite(seg_ic)]
+                        key = f"{seg_name}_h{h}"
+                        results[name][key] = compute_ic_stats(seg_ic)
+                n_ok += 1
             dt_total = time.time() - t0
             if dt_total > 10:
                 print(f"  SLOW: {name} {dt_total:.1f}s (factor={dt_factor:.1f}s)", flush=True)
         except Exception as e:
             results[name] = {}
             n_fail += 1
+            status, error = 'error', f'{type(e).__name__}: {e}'
             print(f"  ERROR: {name} {e}", flush=True)
+            if backend.name == 'cuda':
+                fatal_error = e
+
+        # Persistence failures must escape the factor-computation exception
+        # handler: stop now rather than silently losing more completed work.
+        store.save_factor(name, results[name], status=status, error=error)
+        if fatal_error is not None:
+            raise fatal_error
 
         if (i + 1) % 20 == 0:
             elapsed = time.time() - t_start
@@ -163,37 +151,31 @@ def main():
 
     print(f"\n完成: ok={n_ok}, fail={n_fail}, 耗时={time.time()-t_start:.0f}s", flush=True)
 
-    outpath = OUTPUT / "ic_results_3x3.json"
-    with open(outpath, 'w', encoding='utf-8') as f:
-        json.dump(results, f, indent=2, ensure_ascii=False)
-    print(f"IC结果已保存: {outpath}", flush=True)
+    for h in horizons:
+        full_key = f'full_h{h}'
+        print(f"\n=== IC汇总（全期_{h}日，按|IC|降序前20）===", flush=True)
+        sorted_factors = sorted(results.items(),
+                               key=lambda x: abs(x[1].get(full_key, {}).get('ic_mean', 0)),
+                               reverse=True)
+        print(f"{'因子':>10s} | {f'15-20_h{h}':>10s} {f'21-26_h{h}':>10s} {full_key:>10s}")
+        print("-" * 50)
+        for name, segs in sorted_factors[:20]:
+            ic1 = segs.get(f'2015-2020_h{h}', {}).get('ic_mean', 0)
+            ic2 = segs.get(f'2021-2026_h{h}', {}).get('ic_mean', 0)
+            ic_full = segs.get(full_key, {}).get('ic_mean', 0)
+            print(f"{name:>10s} | {ic1:>+10.4f} {ic2:>+10.4f} {ic_full:>+10.4f}")
 
-    print("\n=== IC汇总（全期_2日，按|IC|降序前20）===", flush=True)
-    sorted_factors = sorted(results.items(),
-                           key=lambda x: abs(x[1].get('full_h2', {}).get('ic_mean', 0)),
-                           reverse=True)
-    print(f"{'因子':>10s} | {'15-20_h2':>10s} {'21-26_h2':>10s} {'full_h2':>10s} | {'full_h5':>10s} {'full_h10':>10s}")
-    print("-" * 80)
-    for name, segs in sorted_factors[:20]:
-        v = segs.get
-        ic1 = v('2015-2020_h2', {}).get('ic_mean', 0)
-        ic2 = v('2021-2026_h2', {}).get('ic_mean', 0)
-        ic3 = v('full_h2', {}).get('ic_mean', 0)
-        ic5 = v('full_h5', {}).get('ic_mean', 0)
-        ic10 = v('full_h10', {}).get('ic_mean', 0)
-        print(f"{name:>10s} | {ic1:>+10.4f} {ic2:>+10.4f} {ic3:>+10.4f} | {ic5:>+10.4f} {ic10:>+10.4f}")
-
-    print(f"\n=== 总体统计（全期_2日）===", flush=True)
-    ic_means = [v.get('full_h2', {}).get('ic_mean', 0) for v in results.values()]
-    t_vals = [abs(v.get('full_h2', {}).get('t_value', 0)) for v in results.values()]
-    print(f"因子总数: {len(results)}")
-    print(f"|IC|>0.02: {sum(1 for x in ic_means if abs(x) > 0.02)}")
-    print(f"|t|>2: {sum(1 for x in t_vals if x > 2)}")
+        print(f"\n=== 总体统计（全期_{h}日）===", flush=True)
+        ic_means = [v.get(full_key, {}).get('ic_mean', 0) for v in results.values()]
+        t_vals = [abs(v.get(full_key, {}).get('t_value', 0)) for v in results.values()]
+        print(f"因子总数: {len(results)}")
+        print(f"|IC|>0.02: {sum(1 for x in ic_means if abs(x) > 0.02)}")
+        print(f"|t|>2: {sum(1 for x in t_vals if x > 2)}")
 
     rows = []
     for name, segs in results.items():
         row = {'factor': name}
-        for seg_name in ['2015-2020', '2021-2026', 'full']:
+        for seg_name in seg_masks:
             for h in horizons:
                 key = f"{seg_name}_h{h}"
                 s = segs.get(key, {})
@@ -203,30 +185,12 @@ def main():
                 row[f'{key}_win'] = s.get('win_rate', 0)
                 row[f'{key}_n'] = s.get('n', 0)
         rows.append(row)
-    pd.DataFrame(rows).to_csv(OUTPUT / "factor_summary_3x3.csv", index=False)
-    print(f"汇总已保存: {OUTPUT / 'factor_summary_3x3.csv'}", flush=True)
+    saved = store.finalize(results, pd.DataFrame(rows), backend.describe(),
+                           'ic_results_3x3.json', 'factor_summary_3x3.csv')
+    print(f"IC结果已保存: {saved['json']}", flush=True)
+    print(f"汇总已保存: {saved['csv']}", flush=True)
 
 
-def fast_rank_ic_with_mask(factor, r_centered, r_norm, valid_day):
-    """返回带NaN的IC数组（保留日期对齐，支持分段切分）"""
-    T, N = factor.shape
-    
-    f_df = pd.DataFrame(factor)
-    f_rank = f_df.rank(axis=1).values.astype(np.float64)
-    
-    mask = ~np.isnan(factor) & (r_norm > 0)[:, None]
-    f_rank = np.where(mask, f_rank, 0.0)
-    
-    n_valid = mask.sum(axis=1)
-    f_mean = f_rank.sum(axis=1) / np.maximum(n_valid, 1)
-    f_centered = f_rank - f_mean[:, None]
-    f_centered = np.where(mask, f_centered, 0.0)
-    f_norm = np.sqrt((f_centered ** 2).sum(axis=1))
-    
-    num = (f_centered * r_centered).sum(axis=1)
-    den = f_norm * r_norm
-    ic = np.where(valid_day & (den > 0), num / np.where(den > 0, den, 1), np.nan)
-    return ic
 
 
 if __name__ == "__main__":

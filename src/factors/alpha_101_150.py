@@ -369,11 +369,10 @@ def alpha149(open, high, low, close, vol, amount, vwap, benchmark_close=None, **
     dbc = DELAY(bc, 1)
     stock_ret = close / DELAY(close, 1) - 1
     bench_ret = bc / dbc - 1
-    cond = bc < dbc
-    # FILTER+REGBETA: 筛出下跌日后回归
-    filtered_stock = np.where(cond, stock_ret, np.nan)
-    filtered_bench = np.where(cond, bench_ret, np.nan)
-    return REGBETA(filtered_stock, filtered_bench, 252)
+    # 主动筛选不是数据缺失：显式传入三态条件，避免用NaN伪装未选中日。
+    known = np.isfinite(bc) & np.isfinite(dbc) & (bc > 0) & (dbc > 0)
+    selection = np.where(known, (bc < dbc).astype(float), np.nan)
+    return REGBETA(stock_ret, bench_ret, 252, selection=selection)
 
 
 def alpha150(open, high, low, close, vol, amount, vwap, **kw):

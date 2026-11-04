@@ -1,0 +1,2 @@
+# Optional: required only for Step4 PNG curve exports.
+matplotlib>=3.8,<4

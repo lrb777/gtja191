@@ -1,7 +1,7 @@
 # coding=utf-8
 """
 Step0: 从 DolphinDB 获取 Alpha191 所需数据（2014-2026）
-分年拉取全A个股 + 中证500指数
+分年拉取沪深个股（按配置排除北交所）+ 中证500指数
 """
 import sys
 import os
@@ -9,12 +9,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import pandas as pd
 from src.data.ddb_client import DDBClient
-from config.settings import BENCHMARK_INDEX, DATA_RAW
+from config.settings import BENCHMARK_INDEX, DATA_RAW, EXCLUDED_STOCK_EXCHANGES
 
 YEARS = list(range(2014, 2027))
 
 
 def main():
+    DATA_RAW.mkdir(parents=True, exist_ok=True)
     with DDBClient() as c:
         all_stocks = []
         for year in YEARS:
@@ -22,6 +23,9 @@ def main():
             end = f"{year}-12-31" if year < 2026 else "2026-08-31"
             print(f"获取 {start} ~ {end} ...", end=" ", flush=True)
             df = c.get_stock_daily(start, end)
+            excluded_suffixes = tuple("." + exchange for exchange in EXCLUDED_STOCK_EXCHANGES)
+            if excluded_suffixes and not df.empty:
+                df = df.loc[~df["ts_code"].str.endswith(excluded_suffixes, na=False)].copy()
             print(f"{len(df)} 条, {df['ts_code'].nunique()} 只股票")
             all_stocks.append(df)
 

@@ -4,7 +4,7 @@
 """
 import sys, os, time, warnings
 warnings.filterwarnings('ignore')
-sys.path.insert(0, r'D:\gtja191')
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import numpy as np
 from config.settings import DATA_PROCESSED

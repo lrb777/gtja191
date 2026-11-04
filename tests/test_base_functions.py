@@ -80,7 +80,7 @@ class TestRolling:
         S1 = make_panel(10, 3)
         S2 = np.ones((10, 3))
         c = CORR(S1, S2, 5)
-        assert np.all(c[4] == 0.0)
+        assert np.isnan(c).all()  # A constant series has undefined correlation.
 
     def test_tsmax(self):
         S = make_panel(10, 3)
@@ -123,13 +123,13 @@ class TestWeighted:
         expected = (S[0:3] * wgt[:, None]).sum(axis=0)
         assert np.allclose(w[2], expected)
 
-    def test_decaylinear_equals_wma(self):
-        S = make_panel(10, 3)
+    def test_decaylinear_latest_weight_is_largest(self):
+        S = np.arange(1, 11, dtype=float)[:, None]
         d = DECAYLINEAR(S, 5)
         w = WMA(S, 5)
-        # 忽略NaN比较
-        mask = ~(np.isnan(d) | np.isnan(w))
-        assert np.allclose(d[mask], w[mask])
+        for t in range(4, len(S)):
+            assert d[t, 0] == pytest.approx(np.dot(S[t - 4:t + 1, 0], [1, 2, 3, 4, 5]) / 15)
+            assert w[t, 0] == pytest.approx(np.dot(S[t - 4:t + 1, 0], [5, 4, 3, 2, 1]) / 15)
 
 
 class TestSMA:

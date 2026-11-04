@@ -1,0 +1,3 @@
+# Optional; requires an NVIDIA GPU, compatible driver and CUDA Toolkit 13.x.
+# See https://docs.cupy.dev/en/stable/install.html for other CUDA versions.
+cupy-cuda13x==14.2.0

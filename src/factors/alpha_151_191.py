@@ -350,10 +350,15 @@ def alpha190(open, high, low, close, vol, amount, vwap, **kw):
     dc19 = DELAY(close, 19)
     with np.errstate(invalid='ignore', divide='ignore'):
         r = close / dc1 - 1
-        g = np.where(dc19 > 0, dc19 ** (1.0/20) - 1, np.nan)
+        # The report threshold is a price ratio, never a price level.
+        # Keep the existing candidate's symmetric squared deviations; the
+        # report's asymmetric first term remains separately flagged in audit.
+        ratio = np.where((close > 0) & (dc19 > 0), close / dc19, np.nan)
+        g = np.where(np.isfinite(ratio) & (ratio > 0), ratio ** (1.0/20) - 1, np.nan)
     diff = r - g
-    cond_up = r > g
-    cond_dn = r < g
+    known = np.isfinite(r) & np.isfinite(g)
+    cond_up = np.where(known, (r > g).astype(float), np.nan)
+    cond_dn = np.where(known, (r < g).astype(float), np.nan)
     count_up = COUNT(cond_up, 20)
     count_dn = COUNT(cond_dn, 20)
     sumif_up = SUMIF(diff ** 2, cond_up, 20)

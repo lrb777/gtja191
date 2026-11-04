@@ -1,34 +1,43 @@
-# Data files (too large for git)
-data/raw/*.parquet
-data/raw/*.csv
-data/processed/*.npz
-data/processed/*.npy
+# Local data, generated results and recoverable history
+/data/*
+!/data/README.md
+/output/
+/backups/
+/archive/*
+!/archive/README.md
+/references/*
+!/references/README.md
+gmcache/
+*_output/
+*.npz
+*.npy
+*.parquet
+*.log
+*.pdf
 
-# Output files (regenerable)
-output/*.json
-output/*.csv
-output/*.npz
-output/figures/
-output/reports/
+# Private machine configuration
+local_settings.json
+.env
+.env.*
+!.env.example
+*.pem
+*.key
 
-# Python
+# Python and test caches
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
 .eggs/
 *.egg-info/
 dist/
 build/
 
-# IDE
+# Editor and OS files
 .vscode/
 .idea/
 *.swp
 *~
-
-# OS
 Thumbs.db
 .DS_Store
-
-# PDF
-*.pdf

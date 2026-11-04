@@ -1,133 +1,125 @@
-"""
-截面算子（每日跨股票操作）
+"""每日截面排名及完整固定窗口回归。
 
-输入: (T, N) 形状的 numpy 数组（行=交易日, 列=股票）
-输出: 同形状数组
+所有非有限值均按缺失处理；缺失不参与排名，也不会被回归补成零。
 """
 import numpy as np
 
+from ._validation import as_float, condition, finish, panel, window
+
 
 def RANK(S):
-    """截面排名，归一化到[0,1]，从0开始，并列取平均。
+    """对每行有限值取平均并列排名，并归一化到 [0, 1]。
 
-    对每个交易日（行），对所有股票排名。
+    单个有效值保留既有的 0.5 约定；缺失位置及全缺失行保持 NaN。
     """
-    result = np.full_like(S, np.nan, dtype=np.float64)
-    T, N = S.shape
-    for t in range(T):
-        row = S[t]
-        valid = ~np.isnan(row)
-        n_valid = valid.sum()
-        if n_valid < 2:
+    values = panel(S)
+    result = np.full_like(values, np.nan)
+    for t, row in enumerate(values):
+        valid = np.flatnonzero(np.isfinite(row))
+        count = len(valid)
+        if count == 0:
+            continue
+        if count == 1:
             result[t, valid] = 0.5
             continue
-        # 使用平均排名处理并列
-        ranks = np.full(N, np.nan)
-        ranks[valid] = row[valid].argsort().argsort().astype(float)
-        # 处理并列：对相同值取平均排名
-        vals = row[valid]
-        sorted_idx = np.argsort(vals)
-        sorted_vals = vals[sorted_idx]
-        # 找到并列组
-        i = 0
-        avg_ranks = ranks.copy()
-        valid_indices = np.where(valid)[0]
-        while i < len(sorted_vals):
-            j = i
-            while j + 1 < len(sorted_vals) and sorted_vals[j + 1] == sorted_vals[i]:
-                j += 1
-            if j > i:
-                avg_rank = (i + j) / 2.0
-                for k in range(i, j + 1):
-                    orig_idx = valid_indices[sorted_idx[k]]
-                    avg_ranks[orig_idx] = avg_rank
-            i = j + 1
-        # 归一化到[0,1]
-        n_valid = valid.sum()
-        if n_valid > 1:
-            result[t] = avg_ranks / (n_valid - 1)
+        order = np.argsort(row[valid], kind="stable")
+        ordered = row[valid[order]]
+        starts = np.r_[0, np.flatnonzero(ordered[1:] != ordered[:-1]) + 1]
+        ends = np.r_[starts[1:], count]
+        ranks = np.repeat((starts + ends - 1) / 2.0, ends - starts)
+        result[t, valid[order]] = ranks / (count - 1)
+    return result
+
+
+def _regression(S, X, n, residual, selection):
+    values = panel(S)
+    n = window(n)
+    if n < 2:
+        raise ValueError("回归窗口 n 必须至少为 2")
+    times, stocks = values.shape
+    x = as_float(X)
+    template = False
+    if x.ndim == 1:
+        if len(x) == times:
+            x = np.broadcast_to(x[:, None], values.shape)
+        elif len(x) == n:
+            # SEQUENCE(n) 是每个回归窗口重复使用的局部坐标，不是短历史。
+            x = np.broadcast_to(x[:, None], (n, stocks))
+            template = True
         else:
-            result[t, valid] = 0.5
-    return result
+            raise ValueError("一维 X 的长度必须等于总交易日数或回归窗口 n")
+    elif x.ndim != 2 or x.shape != values.shape:
+        raise ValueError("二维 X 必须与 S 形状一致")
+
+    selected = None
+    if selection is not None:
+        selected = condition(selection)
+        if selected.ndim == 1 and len(selected) == times:
+            selected = selected[:, None]
+        if selected.shape not in (values.shape, (times, 1)):
+            raise ValueError("selection 必须与 S 形状一致，或为共同的 (T,) / (T, 1) 条件")
+        selected = np.broadcast_to(selected, values.shape)
+
+    result = np.full_like(values, np.nan)
+    for t in range(n - 1, times):
+        ys = values[t - n + 1:t + 1]
+        xs = x if template else x[t - n + 1:t + 1]
+        if selected is None:
+            include = np.ones_like(ys, dtype=bool)
+            valid = np.isfinite(ys).all(axis=0) & np.isfinite(xs).all(axis=0)
+        else:
+            selected_window = selected[t - n + 1:t + 1]
+            include = selected_window == 1
+            valid = (np.isfinite(selected_window).all(axis=0)
+                     & (include.sum(axis=0) >= 2)
+                     & (~include | (np.isfinite(ys) & np.isfinite(xs))).all(axis=0))
+        if not valid.any():
+            continue
+        included = include[:, valid]
+        xv = np.where(included, xs[:, valid], 0.0)
+        yv = np.where(included, ys[:, valid], 0.0)
+        count = included.sum(axis=0)
+        # 常量十进制数的 mean 可能存在舍入误差，不能仅依靠 ss_xx > 0。
+        # 显式筛选时只检查真正参与拟合的 X，未选值不影响判断。
+        x_max = np.where(included, xv, -np.inf).max(axis=0)
+        x_min = np.where(included, xv, np.inf).min(axis=0)
+        has_variation = x_max > x_min
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            x_mean = xv.sum(axis=0) / count
+            y_mean = yv.sum(axis=0) / count
+            centered_x = np.where(included, xv - x_mean, 0.0)
+            centered_y = np.where(included, yv - y_mean, 0.0)
+            ss_xx = (centered_x * centered_x).sum(axis=0)
+            ss_xy = (centered_x * centered_y).sum(axis=0)
+            beta = np.divide(ss_xy, ss_xx, out=np.full_like(ss_xx, np.nan),
+                             where=has_variation & (ss_xx > 0) & np.isfinite(ss_xx))
+            if residual:
+                fitted_latest = y_mean + beta * (xv[-1] - x_mean)
+                result[t, valid] = np.where(included[-1], yv[-1] - fitted_latest, np.nan)
+            else:
+                result[t, valid] = beta
+    return finish(result)
 
 
-def REGBETA(S, X, n):
-    """OLS回归系数β（含截距），窗口n。
+def REGBETA(S, X, n, *, selection=None):
+    """含截距 OLS 斜率，要求完整 n 对有限值且 n >= 2。
 
-    S: 因变量 (T, N)
-    X: 自变量 (T, N) 或 (T,)（单序列如SEQUENCE）
-    n: 回归窗口
-
-    返回: 每个时点最近的β值 (T, N)
+    X 支持 (T, N)、长度 T 的共同历史或长度 n 的窗口模板。
+    未满窗口、含缺失或 X 为常量时返回 NaN。显式 selection 可筛选窗口内
+    的观测：完整 n 日条件均须已知，选中值须全部有限且至少 2 对。
+    未选中的数据不参与，不能用数据本身的 NaN 自动代替筛选条件。
     """
-    result = np.full_like(S, np.nan, dtype=np.float64)
-    T, N = S.shape
-
-    if X.ndim == 1:
-        X = np.tile(X[:, None], (1, N))
-
-    for t in range(n - 1, T):
-        seg_s = S[t - n + 1:t + 1]
-        seg_x = X[t - n + 1:t + 1]
-        for j in range(N):
-            ys = seg_s[:, j]
-            xs = seg_x[:, j]
-            mask = ~(np.isnan(ys) | np.isnan(xs))
-            cnt = mask.sum()
-            if cnt < 3:
-                continue
-            xs_v = xs[mask]
-            ys_v = ys[mask]
-            x_mean = xs_v.mean()
-            y_mean = ys_v.mean()
-            ss_xx = np.sum((xs_v - x_mean) ** 2)
-            if ss_xx == 0:
-                result[t, j] = 0.0
-            else:
-                ss_xy = np.sum((xs_v - x_mean) * (ys_v - y_mean))
-                result[t, j] = ss_xy / ss_xx
-    return result
+    return _regression(S, X, n, residual=False, selection=selection)
 
 
-def REGRESI(S, X, n):
-    """OLS残差（含截距），返回窗口最近一期的残差。
+def REGRESI(S, X, n, *, selection=None):
+    """含截距 OLS 最近一期残差，窗口与缺失规则同 REGBETA。
 
-    返回: 每个时点最近一期的残差值 (T, N)
+    显式 selection 未选中最近一期时，该期残差为 NaN。
     """
-    result = np.full_like(S, np.nan, dtype=np.float64)
-    T, N = S.shape
-
-    if X.ndim == 1:
-        X = np.tile(X[:, None], (1, N))
-
-    for t in range(n - 1, T):
-        seg_s = S[t - n + 1:t + 1]
-        seg_x = X[t - n + 1:t + 1]
-        for j in range(N):
-            ys = seg_s[:, j]
-            xs = seg_x[:, j]
-            mask = ~(np.isnan(ys) | np.isnan(xs))
-            cnt = mask.sum()
-            if cnt < 3:
-                continue
-            xs_v = xs[mask]
-            ys_v = ys[mask]
-            x_mean = xs_v.mean()
-            y_mean = ys_v.mean()
-            ss_xx = np.sum((xs_v - x_mean) ** 2)
-            if ss_xx == 0:
-                beta = 0.0
-            else:
-                beta = np.sum((xs_v - x_mean) * (ys_v - y_mean)) / ss_xx
-            alpha = y_mean - beta * x_mean
-            # 最近一期残差
-            if mask[-1]:
-                result[t, j] = ys[-1] - (alpha + beta * xs[-1])
-            else:
-                result[t, j] = np.nan
-    return result
+    return _regression(S, X, n, residual=True, selection=selection)
 
 
 def SEQUENCE(n):
-    """生成 1, 2, ..., n 的序列"""
-    return np.arange(1, n + 1, dtype=np.float64)
+    """生成 1, 2, ..., n；n 须为正整数。"""
+    return np.arange(1, window(n) + 1, dtype=np.float64)

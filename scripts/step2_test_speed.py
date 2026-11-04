@@ -7,7 +7,7 @@ warnings.filterwarnings('ignore')
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import numpy as np
-from config.settings import DATA_PROCESSED, OUTPUT, PREDICTION_HORIZON
+from config.settings import DATA_PROCESSED
 from src.factors.alpha_001_050 import *
 
 panel = np.load(DATA_PROCESSED / "panel.npz")

@@ -1,153 +1,168 @@
-"""
-时序基础算子（纯numpy向量化实现）
+"""Time-series operators with a common finite-observation contract.
 
-用 sliding_window_view + numpy 向量化，避免 pandas rolling.apply 的开销。
+NaN and either infinity represent missing observations. Fixed windows need all
+observations, and recover when missing values leave the window. Calculations
+work on 2-D panels and bounded window temporaries, rather than materialising a
+full time-by-stock-by-window array.
 """
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
+from ._validation import as_float, condition, finish, panel, window
+
 
 def _rolling_view(S, n):
-    """返回 (T-n+1, n, N) 的滑动窗口视图"""
+    """Return the zero-copy (T - n + 1, N, n) window view."""
     return sliding_window_view(S, n, axis=0)
 
 
-# =====================================================================
-# 一阶差分与滞后
-# =====================================================================
+def _lag(d):
+    if isinstance(d, (bool, np.bool_)) or not isinstance(d, (int, np.integer)) or d < 0:
+        raise ValueError("lag must be a nonnegative integer")
+    return int(d)
+
+
+def _complete(S, n):
+    """Full-window finite mask, using only a 2-D cumulative count."""
+    missing = np.empty((S.shape[0] + 1, S.shape[1]), dtype=np.int32)
+    missing[0] = 0
+    np.cumsum(~np.isfinite(S), axis=0, dtype=np.int32, out=missing[1:])
+    return missing[n:] == missing[:-n]
+
+
+def _rolling_reduce(S, n, reducer):
+    S, n = panel(S), window(n)
+    result = np.full_like(S, np.nan)
+    if len(S) < n:
+        return result
+    # Per-date reductions avoid allocating a complete 3-D window copy.
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        for t in range(n - 1, len(S)):
+            observations = S[t - n + 1:t + 1]
+            valid = np.isfinite(observations).all(axis=0)
+            row = reducer(observations)
+            result[t, valid] = row[valid]
+    return finish(result)
+
 
 def DELTA(S, d):
-    result = np.full_like(S, np.nan, dtype=np.float64)
-    result[d:] = S[d:] - S[:-d]
-    return result
+    S, d = panel(S), _lag(d)
+    result = np.full_like(S, np.nan)
+    with np.errstate(invalid="ignore", over="ignore"):
+        if d == 0:
+            result = S - S
+        elif d < len(S):
+            result[d:] = S[d:] - S[:-d]
+    return finish(result)
 
 
 def DELAY(S, d):
-    result = np.full_like(S, np.nan, dtype=np.float64)
+    S, d = panel(S), _lag(d)
+    result = np.full_like(S, np.nan)
     if d == 0:
-        return S.copy()
-    result[d:] = S[:-d]
+        return S
+    if d < len(S):
+        result[d:] = S[:-d]
     return result
 
-
-# =====================================================================
-# 滚动窗口聚合
-# =====================================================================
 
 def SUM(S, n):
-    T, N = S.shape
-    result = np.full_like(S, np.nan, dtype=np.float64)
-    if T < n:
+    S, n = panel(S), window(n)
+    result = np.full_like(S, np.nan)
+    if len(S) < n:
         return result
-    # cumsum trick
-    s_filled = np.nan_to_num(S, nan=0.0)
-    csum = np.cumsum(s_filled, axis=0)
-    result[n-1:] = csum[n-1:] - np.concatenate([np.zeros((1, N)), csum[:-n]], axis=0)
-    # 窗口内有NaN → 结果设NaN
-    nan_mask = np.isnan(S).astype(float)
-    nan_count = np.cumsum(nan_mask, axis=0)
-    nan_in_window = nan_count[n-1:] - np.concatenate([np.zeros((1, N)), nan_count[:-n]], axis=0)
-    result[n-1:][nan_in_window > 0] = np.nan
-    return result
+    if n == 1:
+        return S
+    cumulative = np.empty((len(S) + 1, S.shape[1]), dtype=np.float64)
+    cumulative[0] = 0.0
+    with np.errstate(invalid="ignore", over="ignore"):
+        np.cumsum(np.where(np.isfinite(S), S, 0.0), axis=0, out=cumulative[1:])
+        if np.isfinite(cumulative).all():
+            result[n - 1:] = cumulative[n:] - cumulative[:-n]
+            complete = _complete(S, n)
+            result[n - 1:][~complete] = np.nan
+            # A very large old prefix can round away a small, otherwise valid
+            # current window. Recompute only ill-conditioned differences.
+            tolerance = (32 * np.finfo(float).eps
+                         * (np.abs(cumulative[n:]) + np.abs(cumulative[:-n])))
+            unstable = complete & (np.abs(result[n - 1:]) <= tolerance)
+            for start in np.flatnonzero(unstable.any(axis=1)):
+                columns = unstable[start]
+                result[start + n - 1, columns] = np.sum(S[start:start + n, columns], axis=0)
+        else:
+            # Overflow in a historical prefix must not poison later windows.
+            for t in range(n - 1, len(S)):
+                result[t] = np.sum(S[t - n + 1:t + 1], axis=0)
+    return finish(result)
 
 
 def MEAN(S, n):
-    T, N = S.shape
-    result = np.full_like(S, np.nan, dtype=np.float64)
-    if T < n:
-        return result
-    s = SUM(S, n)
-    cnt = np.full_like(S, float(n))
-    nan_count = np.cumsum(np.isnan(S).astype(float), axis=0)
-    nan_in_window = nan_count[n-1:] - np.concatenate([np.zeros((1, N)), nan_count[:-n]], axis=0)
-    cnt[n-1:] = n - nan_in_window
-    with np.errstate(invalid='ignore', divide='ignore'):
-        result = s / cnt
-    result[cnt == 0] = np.nan
-    return result
+    n = window(n)
+    return finish(SUM(S, n) / n)
 
 
 def STD(S, n, ddof=1):
-    T, N = S.shape
-    result = np.full_like(S, np.nan, dtype=np.float64)
-    if T < n:
-        return result
-    m = MEAN(S, n)
-    sq = S ** 2
-    s_sum = SUM(S, n)
-    sq_sum = SUM(sq, n)
-    cnt = np.full_like(S, float(n))
-    nan_count = np.cumsum(np.isnan(S).astype(float), axis=0)
-    nan_in_window = nan_count[n-1:] - np.concatenate([np.zeros((1, N)), nan_count[:-n]], axis=0)
-    cnt[n-1:] = n - nan_in_window
-    with np.errstate(invalid='ignore', divide='ignore'):
-        var = (sq_sum - s_sum * s_sum / cnt) / (cnt - ddof)
-        var = np.maximum(var, 0)
-        result = np.sqrt(var)
-    result[cnt <= ddof] = np.nan
-    return result
+    n = window(n)
+    if isinstance(ddof, (bool, np.bool_)) or not isinstance(ddof, (int, np.integer)) or ddof < 0:
+        raise ValueError("ddof must be a nonnegative integer")
+    if ddof >= n:
+        return np.full_like(panel(S), np.nan)
+
+    def standard_deviation(observations):
+        values = np.std(observations, axis=0, ddof=ddof)
+        # Exact constants are real zero variance, including decimal constants.
+        values[np.ptp(observations, axis=0) == 0] = 0.0
+        return values
+
+    return _rolling_reduce(S, n, standard_deviation)
+
+
+def _paired(S1, S2, n):
+    S1, S2, n = panel(S1), panel(S2), window(n)
+    if S1.shape != S2.shape:
+        raise ValueError("paired operators require panels with identical shapes")
+    return S1, S2, n
 
 
 def COVIANCE(S1, S2, n, ddof=1):
-    T, N = S1.shape
-    result = np.full_like(S1, np.nan, dtype=np.float64)
-    if T < n:
+    S1, S2, n = _paired(S1, S2, n)
+    if isinstance(ddof, (bool, np.bool_)) or not isinstance(ddof, (int, np.integer)) or ddof < 0:
+        raise ValueError("ddof must be a nonnegative integer")
+    result = np.full_like(S1, np.nan)
+    if ddof >= n:
         return result
-    m1 = MEAN(S1, n)
-    m2 = MEAN(S2, n)
-    cross_sum = SUM(S1 * S2, n)
-    cnt = np.full_like(S1, float(n))
-    nan_mask = np.isnan(S1) | np.isnan(S2)
-    nan_count = np.cumsum(nan_mask.astype(float), axis=0)
-    nan_in_window = nan_count[n-1:] - np.concatenate([np.zeros((1, N)), nan_count[:-n]], axis=0)
-    cnt[n-1:] = n - nan_in_window
-    with np.errstate(invalid='ignore', divide='ignore'):
-        cov = (cross_sum - cnt * m1 * m2) / (cnt - ddof)
-        result = cov
-    result[cnt <= ddof] = np.nan
-    return result
+    with np.errstate(invalid="ignore", over="ignore"):
+        for t in range(n - 1, len(S1)):
+            x, y = S1[t - n + 1:t + 1], S2[t - n + 1:t + 1]
+            valid = np.isfinite(x).all(axis=0) & np.isfinite(y).all(axis=0)
+            xc, yc = x - np.mean(x, axis=0), y - np.mean(y, axis=0)
+            cov = np.sum(xc * yc, axis=0) / (n - ddof)
+            cov[(np.ptp(x, axis=0) == 0) | (np.ptp(y, axis=0) == 0)] = 0.0
+            result[t, valid] = cov[valid]
+    return finish(result)
 
 
 def CORR(S1, S2, n):
-    T, N = S1.shape
-    result = np.full_like(S1, np.nan, dtype=np.float64)
-    if T < n:
-        return result
-    m1 = MEAN(S1, n)
-    m2 = MEAN(S2, n)
-    s1 = STD(S1, n, ddof=0)
-    s2 = STD(S2, n, ddof=0)
-    cov = COVIANCE(S1, S2, n, ddof=0)
-    with np.errstate(invalid='ignore', divide='ignore'):
-        result = cov / (s1 * s2)
-    # 零方差 → 0
-    result = np.where(np.isnan(result), 0.0, result)
-    result = np.where(np.isinf(result), 0.0, result)
-    return result
+    S1, S2, n = _paired(S1, S2, n)
+    result = np.full_like(S1, np.nan)
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        for t in range(n - 1, len(S1)):
+            x, y = S1[t - n + 1:t + 1], S2[t - n + 1:t + 1]
+            valid = (np.isfinite(x).all(axis=0) & np.isfinite(y).all(axis=0)
+                     & (np.ptp(x, axis=0) > 0) & (np.ptp(y, axis=0) > 0))
+            xc, yc = x - np.mean(x, axis=0), y - np.mean(y, axis=0)
+            sx, sy = np.sqrt(np.sum(xc * xc, axis=0)), np.sqrt(np.sum(yc * yc, axis=0))
+            corr = np.sum((xc / sx) * (yc / sy), axis=0)
+            result[t, valid] = np.clip(corr[valid], -1.0, 1.0)
+    return finish(result)
 
-
-# =====================================================================
-# 滚动极值
-# =====================================================================
 
 def TSMAX(S, n):
-    T, N = S.shape
-    result = np.full_like(S, np.nan, dtype=np.float64)
-    if T < n:
-        return result
-    windows = _rolling_view(S, n)  # (T-n+1, N, n) — sliding_window_view on axis=0
-    result[n-1:] = np.nanmax(windows, axis=-1)
-    return result
+    return _rolling_reduce(S, n, lambda observations: np.max(observations, axis=0))
 
 
 def TSMIN(S, n):
-    T, N = S.shape
-    result = np.full_like(S, np.nan, dtype=np.float64)
-    if T < n:
-        return result
-    windows = _rolling_view(S, n)
-    result[n-1:] = np.nanmin(windows, axis=-1)
-    return result
+    return _rolling_reduce(S, n, lambda observations: np.min(observations, axis=0))
 
 
 def MAX(S, n):
@@ -158,124 +173,73 @@ def MIN(S, n):
     return TSMIN(S, n)
 
 
-# =====================================================================
-# 时序排名
-# =====================================================================
-
 def TSRANK(S, n):
-    T, N = S.shape
-    result = np.full_like(S, np.nan, dtype=np.float64)
-    if T < n:
-        return result
-    windows = _rolling_view(S, n)  # (T-n+1, N, n)
-    today = S[n-1:]  # (T-n+1, N)
-    count_le = np.sum(windows <= today[:, :, None], axis=-1)  # (T-n+1, N)
-    valid_count = np.sum(~np.isnan(windows), axis=-1)
-    with np.errstate(invalid='ignore', divide='ignore'):
-        result[n-1:] = count_le / valid_count
-    result[n-1:][valid_count == 0] = np.nan
-    return result
+    n = window(n)
+    # Preserve the existing count_le / n convention for ties and n == 1.
+    return _rolling_reduce(S, n, lambda observations:
+                           np.sum(observations <= observations[-1], axis=0) / n)
 
 
-# =====================================================================
-# 加权移动平均
-# =====================================================================
+def _weighted(S, n, latest_largest):
+    n = window(n)
+    weights = np.arange(1, n + 1, dtype=np.float64)
+    if not latest_largest:
+        weights = weights[::-1]
+    weights = weights / weights.sum()
+    return _rolling_reduce(S, n, lambda observations:
+                           np.sum(observations * weights[:, None], axis=0))
+
 
 def WMA(S, n):
-    T, N = S.shape
-    result = np.full_like(S, np.nan, dtype=np.float64)
-    if T < n:
-        return result
-    weights = np.arange(1, n + 1, dtype=np.float64)[::-1]  # n, n-1, ..., 1
-    windows = _rolling_view(S, n)  # (T-n+1, N, n)
-    wgt = weights[None, None, :]  # (1, 1, n)
-    wsum = np.sum(windows * wgt, axis=-1)
-    result[n-1:] = wsum / weights.sum()
-    return result
+    """Preserve WMA's oldest-to-newest weights n, ..., 1."""
+    return _weighted(S, n, latest_largest=False)
 
 
 def DECAYLINEAR(S, n):
-    return WMA(S, n)
+    """Linearly decay past values: newest observation has weight n."""
+    return _weighted(S, n, latest_largest=True)
 
-
-# =====================================================================
-# SMA 递推（无法向量化，但单列很快）
-# =====================================================================
 
 def SMA(S, n, m):
-    T, N = S.shape
-    result = np.full_like(S, np.nan, dtype=np.float64)
+    S, n, m = panel(S), window(n), window(m)
+    if m > n:
+        raise ValueError("SMA requires 1 <= m <= n")
+    result = np.full_like(S, np.nan)
+    previous = np.full(S.shape[1], np.nan)
     ratio = m / n
-    for j in range(N):
-        col = S[:, j]
-        first_valid = None
-        for t in range(T):
-            if not np.isnan(col[t]):
-                if first_valid is None:
-                    result[t, j] = col[t]
-                    first_valid = t
-                else:
-                    result[t, j] = ratio * col[t] + (1 - ratio) * result[t - 1, j]
-    return result
+    with np.errstate(invalid="ignore", over="ignore"):
+        for t in range(len(S)):
+            valid = np.isfinite(S[t])
+            continuing = valid & np.isfinite(previous)
+            result[t, valid] = S[t, valid]
+            result[t, continuing] = ratio * S[t, continuing] + (1 - ratio) * previous[continuing]
+            # Missing input resets this stock; the next valid input reseeds it.
+            previous = result[t]
+    return finish(result)
 
-
-# =====================================================================
-# 其他
-# =====================================================================
 
 def COUNT(cond, n):
-    return SUM(cond.astype(float), n)
+    return SUM(condition(cond), n)
 
 
 def PROD(S, n):
-    T, N = S.shape
-    result = np.full_like(S, np.nan, dtype=np.float64)
-    if T < n:
-        return result
-    windows = _rolling_view(np.nan_to_num(S, nan=1.0), n)
-    result[n-1:] = np.prod(windows, axis=-1)
-    return result
+    return _rolling_reduce(S, n, lambda observations: np.prod(observations, axis=0))
 
 
 def HIGHDAY(S, n):
-    T, N = S.shape
-    result = np.full_like(S, np.nan, dtype=np.float64)
-    if T < n:
-        return result
-    windows = _rolling_view(S, n)  # (T-n+1, N, n)
-    for t in range(windows.shape[0]):
-        w = windows[t]  # (N, n)
-        for j in range(N):
-            col = w[j]
-            valid = col[~np.isnan(col)]
-            if len(valid) == 0:
-                continue
-            max_idx = np.nanargmax(col)
-            result[t + n - 1, j] = (n - 1) - max_idx
-    return result
+    n = window(n)
+    return _rolling_reduce(S, n, lambda observations:
+                           (n - 1 - np.argmax(observations, axis=0)).astype(float))
 
 
 def LOWDAY(S, n):
-    T, N = S.shape
-    result = np.full_like(S, np.nan, dtype=np.float64)
-    if T < n:
-        return result
-    windows = _rolling_view(S, n)  # (T-n+1, N, n)
-    for t in range(windows.shape[0]):
-        w = windows[t]
-        for j in range(N):
-            col = w[j]
-            valid = col[~np.isnan(col)]
-            if len(valid) == 0:
-                continue
-            min_idx = np.nanargmin(col)
-            result[t + n - 1, j] = (n - 1) - min_idx
-    return result
+    n = window(n)
+    return _rolling_reduce(S, n, lambda observations:
+                           (n - 1 - np.argmin(observations, axis=0)).astype(float))
 
 
 def SUMIF(S, cond, n):
-    masked = np.where(cond, S, 0.0)
-    return SUM(masked, n)
+    return SUM(WHERE(cond, panel(S), 0.0), n)
 
 
 def SUMAC(S, n):
@@ -283,44 +247,57 @@ def SUMAC(S, n):
 
 
 def FILTER(S, n):
-    result = S.copy().astype(bool)
-    T = S.shape[0]
-    for t in range(T):
-        if S[t].any():
-            for k in range(1, n):
-                if t + k < T:
-                    result[t + k] = False
+    """Emit a signal per stock, then suppress its next n - 1 dates.
+
+    Unknown inputs remain NaN, even during suppression. A suppressed signal
+    does not restart the suppression interval.
+    """
+    cond, n = panel(condition(S)), window(n)
+    result = np.full_like(cond, np.nan)
+    next_allowed = np.zeros(cond.shape[1], dtype=np.int64)
+    for t in range(len(cond)):
+        valid = np.isfinite(cond[t])
+        emit = valid & (cond[t] != 0) & (t >= next_allowed)
+        result[t, valid] = emit[valid].astype(float)
+        next_allowed[emit] = t + n
     return result
 
 
-# =====================================================================
-# 逐元素运算
-# =====================================================================
-
 def ABS(S):
-    return np.abs(S)
+    return finish(np.abs(as_float(S)))
 
 
 def LOG(S):
-    with np.errstate(invalid='ignore', divide='ignore'):
-        return np.where(S > 0, np.log(S), np.nan)
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        return finish(np.log(as_float(S)))
 
 
 def SIGN(S):
-    return np.sign(S)
+    return finish(np.sign(as_float(S)))
 
 
 def POWER(S, p):
-    with np.errstate(invalid='ignore'):
-        return np.power(S, p)
+    base, exponent = np.broadcast_arrays(as_float(S), as_float(p))
+    valid = np.isfinite(base) & np.isfinite(exponent)
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        return finish(np.where(valid, np.power(base, exponent), np.nan))
 
 
 def SCALE(S):
-    mean = np.nanmean(S, axis=1, keepdims=True)
-    std = np.nanstd(S, axis=1, keepdims=True)
-    with np.errstate(invalid='ignore', divide='ignore'):
-        return np.where(std > 0, (S - mean) / std, 0.0)
+    S = panel(S)
+    result = np.full_like(S, np.nan)
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        for t in range(len(S)):
+            valid = np.isfinite(S[t])
+            values = S[t, valid]
+            if len(values) < 2 or np.ptp(values) == 0:
+                continue
+            std = np.std(values)
+            if np.isfinite(std) and std > 0:
+                result[t, valid] = (values - np.mean(values)) / std
+    return finish(result)
 
 
 def WHERE(cond, x, y):
-    return np.where(cond, x, y)
+    cond, x, y = np.broadcast_arrays(condition(cond), as_float(x), as_float(y))
+    return finish(np.where(np.isfinite(cond), np.where(cond != 0, x, y), np.nan))

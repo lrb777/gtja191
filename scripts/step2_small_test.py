@@ -2,16 +2,19 @@
 """小样本测试：只取100只股票"""
 import sys, os, time, warnings
 warnings.filterwarnings('ignore')
-sys.path.insert(0, r'D:\gtja191')
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import numpy as np
-from config.settings import DATA_PROCESSED, OUTPUT, PREDICTION_HORIZON
+from config.settings import DATA_PROCESSED
 
 panel = np.load(DATA_PROCESSED / "panel.npz")
 T, N = panel["close"].shape
 N_sub = 100  # 只取100只
 
-data = {k: panel[k][:, :N_sub] for k in panel.files}
+data = {}
+for key in panel.files:
+    value = panel[key]
+    data[key] = value[:, :N_sub] if value.ndim == 2 else value
 print(f"T={T}, N_sub={N_sub}")
 
 bm_ret = np.nanmean(data["ret"], axis=1, keepdims=True)
@@ -19,10 +22,6 @@ bm_close = np.cumprod(1 + bm_ret, axis=0)
 bm_open = np.roll(bm_close, 1); bm_open[0] = bm_close[0]
 data["benchmark_close"] = np.tile(bm_close, (1, N_sub))
 data["benchmark_open"] = np.tile(bm_open, (1, N_sub))
-
-h = PREDICTION_HORIZON
-fwd_ret = np.full_like(data["close"], np.nan)
-fwd_ret[:-h] = data["close"][h:] / data["close"][:-h] - 1
 
 from src.factors.alpha_001_050 import *
 from src.factors.alpha_051_100 import *

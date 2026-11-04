@@ -1,0 +1,6 @@
+numpy
+pandas
+scipy
+pyarrow
+dolphindb
+-r requirements-plot.txt
