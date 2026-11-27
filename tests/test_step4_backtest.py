@@ -1,6 +1,7 @@
 """Equal-count market groups and portfolio counterexamples; synthetic data only."""
 import importlib.util
 import json
+from types import SimpleNamespace
 from pathlib import Path
 
 import numpy as np
@@ -222,9 +223,12 @@ def run_synthetic_main(tmp_path, monkeypatch, score):
     monkeypatch.setattr(step4, "REBALANCE_DAYS", 5)
     monkeypatch.setattr(step4, "SELECTED_FACTORS", ["alpha42", "alpha132"])
     monkeypatch.setattr(step4, "POSITIVE_IC", ["alpha42"])
-    functions = {"alpha42": lambda **data: score.copy(),
-                 "alpha132": lambda **data: -score.copy()}
-    monkeypatch.setattr(step4, "get_alpha_func", lambda name: functions[name])
+    factors = {"alpha42": score.copy(), "alpha132": -score.copy()}
+    cache = SimpleNamespace(path=processed / "neutral_cache",
+                            metadata={"fingerprint": "synthetic-neutral-cache"},
+                            load_factor=lambda name: factors[name])
+    monkeypatch.setattr(step4, "open_neutral_cache", lambda *args, **kwargs: cache)
+    monkeypatch.setattr(step4, "get_alpha_func", lambda name: pytest.fail("Raw factors must not be recomputed"))
     step4.main()
     results = json.loads((step4.OUTPUT / "backtest_results.json").read_text(encoding="utf-8"))
     frame = pd.read_csv(step4.OUTPUT / "backtest_summary.csv").set_index("factor")
@@ -238,6 +242,8 @@ def test_main_negative_and_positive_groups_save_all_performance_and_curves(tmp_p
     assert "top50" not in json.dumps(results).lower()
     assert not any("top50" in column.lower() for column in frame.columns)
     for name, result in results.items():
+        assert result["factor_representation"] == "industry_size_ols_residual"
+        assert result["factor_cache"]["fingerprint"] == "synthetic-neutral-cache"
         assert result["grouping_policy"]
         assert result["grouping_policy_details"]
         assert result["long_short_stats"]["ann_return"] > 0
@@ -272,6 +278,19 @@ def test_main_negative_and_positive_groups_save_all_performance_and_curves(tmp_p
     output = capsys.readouterr().out
     assert "信号不足" in output
     assert "Top50" not in output
+
+
+def test_main_requires_neutral_cache_without_raw_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(step4, "OUTPUT", tmp_path / "output")
+
+    def missing_cache(*args, **kwargs):
+        raise FileNotFoundError("Neutral cache is missing")
+
+    monkeypatch.setattr(step4, "open_neutral_cache", missing_cache)
+    monkeypatch.setattr(step4, "get_alpha_func", lambda name: pytest.fail("Raw factors must not be computed"))
+    with pytest.raises(FileNotFoundError, match="Neutral cache is missing"):
+        step4.main()
+    assert not (step4.OUTPUT / "backtest_results.json").exists()
 
 
 def test_main_keeps_other_groups_curves_when_one_group_remains_incomplete(tmp_path, monkeypatch):

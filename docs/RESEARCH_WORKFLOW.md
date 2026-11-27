@@ -1,4 +1,4 @@
-> 这是目录整理前的研究流程说明。当前入口和目录见项目根 README.md。
+> 这是目录整理前的研究流程说明。当前入口和目录见项目根 README.md，当前研究进度见[研究进度](RESEARCH_PROGRESS.md)。
 
 # GTJA Alpha191 因子复现
 

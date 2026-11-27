@@ -69,8 +69,11 @@ def test_gpu_error_stops_before_publishing_results(tmp_path, monkeypatch, reques
     values = np.ones((30, 30))
     np.savez(processed / 'panel.npz', close=values, quote_open=values, quote_close=values,
              quote_valid=np.ones_like(values, dtype=bool),
-             ipo_eligible=np.ones_like(values, dtype=bool), panel_schema_version=np.array(2))
+             ipo_eligible=np.ones_like(values, dtype=bool), panel_schema_version=np.array(2),
+             circ_mv=values * 1e8)
     np.save(processed / 'dates.npy', np.arange('2019-01-01', '2019-01-31', dtype='datetime64[D]'))
+    stocks = [f'{index:06d}.SZ' for index in range(30)]
+    np.save(processed / 'stocks.npy', np.array(stocks))
     output = tmp_path / 'output'
 
     class FailingCuda:
@@ -94,11 +97,17 @@ def test_gpu_error_stops_before_publishing_results(tmp_path, monkeypatch, reques
         module.main()
     assert not (output / 'ic_results_3x3.json').exists()
     assert not (output / 'factor_summary_3x3.csv').exists()
+    assert not (output / 'ic_results_raw.json').exists()
+    assert not (output / 'factor_summary_raw.csv').exists()
+    assert not (output / 'ic_results_neutralized.json').exists()
+    assert not (output / 'factor_summary_neutralized.csv').exists()
     import json
     runs = list((output / 'runs').iterdir())
     assert len(runs) == 1
+    assert runs[0].name.startswith('step2_')
     assert json.loads((runs[0] / 'run.json').read_text(encoding='utf-8'))['complete'] is False
     assert json.loads((runs[0] / 'factors' / 'alpha01.json').read_text(encoding='utf-8'))['status'] == 'error'
+    assert not (processed / 'factor_raw/latest.json').exists()
 
 
 def test_cuda_does_not_replace_cpu_function_globals():

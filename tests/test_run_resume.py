@@ -192,8 +192,12 @@ def _tiny_project(folder):
         "src/execution.py": "BACKEND = 'float64'\n",
         "src/data/panel_utils.py": "ENDPOINT = 'open1-closeh'\n",
         "src/data/run_resume.py": "# fixture location only\n",
+        "src/data/raw_cache.py": "RAW_CACHE = 1\n",
+        "src/data/neutral_cache.py": "NEUTRAL_CACHE = 1\n",
+        "src/data/ic_reporting.py": "IC_REPORT = 1\n",
         "src/lib/ts_operators.py": "VALUE = 1\n",
         "src/factors/alpha.py": "VALUE = 1\n",
+        "src/factors/registry.py": "REGISTRY = 1\n",
         "src/cuda/ts_operators.py": "VALUE = 1\n",
         "scripts/step2_compute_and_evaluate.py": "STAGE = 2\n",
         "scripts/step3_neutralize_ic.py": "STAGE = 3\n",
@@ -212,10 +216,11 @@ def _tiny_project(folder):
 
 
 def _signature(monkeypatch, project, stage="step2", horizons=(5, 10), backend=None,
-               factors=FACTORS, extra_inputs=()):
+               factors=FACTORS, extra_inputs=(), raw_cache_fingerprint=None):
     monkeypatch.setattr(run_resume, "__file__", str(project / "src/data/run_resume.py"))
     return run_resume.run_signature(stage, project / "data/processed", horizons,
-                                    backend or DummyBackend(), factors, extra_inputs)
+                                    backend or DummyBackend(), factors, extra_inputs,
+                                    raw_cache_fingerprint=raw_cache_fingerprint)
 
 
 def test_signature_survives_project_relocation_and_code_timestamp_changes(tmp_path, monkeypatch):
@@ -318,3 +323,69 @@ def test_core_signature_shared_but_entrypoint_signature_stage_specific(tmp_path,
     assert step2["identity"]["core_code_sha256"] == step3["identity"]["core_code_sha256"]
     assert step2["identity"]["code_sha256"] != step3["identity"]["code_sha256"]
     assert step2["fingerprint"] != step3["fingerprint"]
+
+
+@pytest.mark.parametrize('relative', ['src/data/neutral_cache.py', 'scripts/step3_neutralize_ic.py'])
+def test_neutral_pipeline_cache_signature_tracks_implementation(tmp_path, monkeypatch, relative):
+    project = tmp_path / 'project'
+    _tiny_project(project)
+    source = project / relative
+    source.write_text('VALUE = 1\n', encoding='utf-8')
+    original = _signature(monkeypatch, project, stage='step3')
+    raw_before = _signature(monkeypatch, project, stage='step2')
+    before = source.stat()
+    source.write_text('VALUE = 2\n', encoding='utf-8')
+    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert source.stat().st_size == before.st_size
+    assert _signature(monkeypatch, project, stage='step3')['fingerprint'] != original['fingerprint']
+    assert _signature(monkeypatch, project, stage='step2') == raw_before
+
+
+def test_raw_signature_includes_stock_order(tmp_path, monkeypatch):
+    project = tmp_path / 'project'
+    processed = _tiny_project(project)
+    original = _signature(monkeypatch, project, stage='step2')
+    assert 'stocks.npy' in {entry['name'] for entry in original['identity']['inputs']}
+    stocks = processed / 'stocks.npy'
+    before = stocks.stat()
+    np.save(stocks, np.array(['B', 'A', 'C']))
+    os.utime(stocks, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert _signature(monkeypatch, project, stage='step2')['fingerprint'] != original['fingerprint']
+
+
+@pytest.mark.parametrize('relative', ['src/data/raw_cache.py', 'src/data/ic_reporting.py', 'src/factors/registry.py'])
+def test_raw_signature_tracks_raw_computation_dependencies(tmp_path, monkeypatch, relative):
+    project = tmp_path / 'project'
+    _tiny_project(project)
+    source = project / relative
+    source.write_text('VALUE = 1\n', encoding='utf-8')
+    original = _signature(monkeypatch, project, stage='step2')
+    before = source.stat()
+    source.write_text('VALUE = 2\n', encoding='utf-8')
+    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert _signature(monkeypatch, project, stage='step2')['fingerprint'] != original['fingerprint']
+
+
+def test_industry_change_invalidates_neutral_signature_but_keeps_raw_cache(tmp_path, monkeypatch):
+    project = tmp_path / 'project'
+    _tiny_project(project)
+    industry = project / 'industry.csv'
+    industry.write_text('A,X\n', encoding='utf-8')
+    raw = _signature(monkeypatch, project, stage='step2')
+    neutral = _signature(monkeypatch, project, stage='step3', extra_inputs=(industry,),
+                         raw_cache_fingerprint=raw['fingerprint'])
+    before = industry.stat()
+    industry.write_text('A,Y\n', encoding='utf-8')
+    os.utime(industry, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert _signature(monkeypatch, project, stage='step2') == raw
+    assert _signature(monkeypatch, project, stage='step3', extra_inputs=(industry,),
+                      raw_cache_fingerprint=raw['fingerprint'])['fingerprint'] != neutral['fingerprint']
+
+
+def test_neutral_signature_tracks_the_exact_raw_cache_version(tmp_path, monkeypatch):
+    project = tmp_path / 'project'
+    _tiny_project(project)
+    original = _signature(monkeypatch, project, stage='step3', raw_cache_fingerprint='a' * 64)
+    assert original['identity']['raw_cache_fingerprint'] == 'a' * 64
+    changed = _signature(monkeypatch, project, stage='step3', raw_cache_fingerprint='b' * 64)
+    assert changed['fingerprint'] != original['fingerprint']

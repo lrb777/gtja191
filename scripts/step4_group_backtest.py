@@ -1,7 +1,7 @@
 # coding=utf-8
 """全市场等人数五分组研究回测；每5个交易日换仓，组内等权。
 
-按信号日有资格且因子有限的全体股票排序，分为Q1-Q5，人数最多相差1。
+按信号日有资格且中性化因子有限的全体股票排序，分为Q1-Q5，人数最多相差1。
 Q5始终对应预期较好的信号，多空为Q5-Q1；沿用五日归档的20因子名单。
 期内停止更新按最后有效收盘价估值、期末结算，停更期间不参与新选股。
 """
@@ -12,8 +12,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import numpy as np
 import pandas as pd
-from config.settings import DATA_PROCESSED, OUTPUT
+from config.settings import DATA_PROCESSED, DATA_RAW, OUTPUT
 from src.data.panel_utils import evaluation_masks, signal_eligibility
+from src.data.neutral_cache import open_neutral_cache
 from src.data.backtest_returns import (build_settlement_returns, SETTLEMENT_POLICY,
                                       SETTLEMENT_ASSUMPTIONS)
 from src.data.backtest_reporting import export_backtest_curves
@@ -50,6 +51,11 @@ GROUPING_ASSUMPTIONS = {
 
 def get_alpha_func(name):
     return globals()[name]
+
+
+def get_all_alpha_funcs():
+    return {name: value for name, value in sorted(globals().items())
+            if name.startswith('alpha') and callable(value)}
 
 
 def factor_selection_details():
@@ -257,6 +263,10 @@ def main():
     print('Step4: 全市场等人数五分组回测 + 单调性检验')
     print('=' * 70)
     selection_details = factor_selection_details()
+    cache = open_neutral_cache(DATA_PROCESSED, DATA_RAW, get_all_alpha_funcs())
+    factor_cache = {'path': str(cache.path),
+                    'fingerprint': cache.metadata['fingerprint']}
+    print(f'因子来源: 行业、市值中性化缓存 {cache.path}', flush=True)
     print(f'固定持有及调仓周期: {REBALANCE_DAYS}个交易日；未扣交易费用。', flush=True)
     print('加载面板数据...', flush=True)
     with np.load(DATA_PROCESSED / 'panel.npz') as panel:
@@ -289,7 +299,7 @@ def main():
         positive = name in POSITIVE_IC
         print(f"\n[{i+1}/{len(SELECTED_FACTORS)}] {name} (IC {'正' if positive else '负'})...", flush=True)
         try:
-            factor = get_alpha_func(name)(**data)
+            factor = cache.load_factor(name)
             if factor.shape != (T, N) or not np.isfinite(factor).any():
                 print('  跳过: 因子无效', flush=True)
                 results[name] = {}
@@ -320,6 +330,8 @@ def main():
                 'holding_period_days': REBALANCE_DAYS,
                 'rebalance_days': REBALANCE_DAYS,
                 'positive_ic': positive,
+                'factor_representation': 'industry_size_ols_residual',
+                'factor_cache': factor_cache,
                 'statistics_scope': 'full_strategy_unassessable_if_any_period_missing',
                 'return_policy': SETTLEMENT_POLICY,
                 'return_policy_details': SETTLEMENT_ASSUMPTIONS.copy(),

@@ -11,7 +11,7 @@ import pandas as pd
 from typing import Optional
 from config.settings import (
     DDB_HOST, DDB_PORT, DDB_USER, DDB_PASSWORD,
-    DDB_DATABASE, DDB_STOCK_TABLE, DDB_INDEX_TABLE
+    DDB_DATABASE, DDB_STOCK_TABLE, DDB_INDEX_TABLE, DDB_FLAGS_TABLE
 )
 
 
@@ -76,6 +76,27 @@ class DDBClient:
             order by ts_code, trade_date
         ''')
         df["trade_date"] = pd.to_datetime(df["trade_date"])
+        return df
+
+    def get_stock_flags(self, start: str, end: str,
+                        ts_codes: Optional[list] = None) -> pd.DataFrame:
+        """获取个股每日交易状态：停牌、ST、涨跌停、开盘涨跌停等。"""
+        sd = self._fmt_date(start)
+        ed = self._fmt_date(end)
+        code_filter = ""
+        if ts_codes is not None and len(ts_codes) > 0:
+            codes_str = ", ".join([f'"{c}"' for c in ts_codes])
+            code_filter = f"and ts_code in [{codes_str}]"
+        df = self.session.run(f'''
+            select ts_code, trade_date, is_suspended, is_st,
+                   limit_status, is_open_limit, listed_trading_days
+            from loadTable("{self.database}", "{DDB_FLAGS_TABLE}")
+            where trade_date >= {sd}
+              and trade_date <= {ed}
+              {code_filter}
+            order by ts_code, trade_date
+        ''')
+        df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.normalize()
         return df
 
     def get_index_daily(self, ts_code: str, start: str, end: str) -> pd.DataFrame:

@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 
-def run_signature(stage, processed, horizons, backend, factor_names, extra_inputs=()):
+def run_signature(stage, processed, horizons, backend, factor_names, extra_inputs=(), raw_cache_fingerprint=None):
     """Identify inputs and formula code without hashing multi-GB panel contents.
 
     File sizes and nanosecond modification times detect replaced input files.
@@ -18,6 +18,10 @@ def run_signature(stage, processed, horizons, backend, factor_names, extra_input
     project = Path(__file__).resolve().parents[2]
     sources = [project / 'config' / 'settings.py', project / 'src' / 'execution.py',
                project / 'src' / 'data' / 'panel_utils.py']
+    for relative in ('src/data/raw_cache.py', 'src/data/ic_reporting.py', 'src/data/result_store.py', 'src/data/run_resume.py'):
+        path = project / relative
+        if path.is_file():
+            sources.append(path)
     for folder in ('src/lib', 'src/factors', 'src/cuda'):
         sources.extend(sorted((project / folder).glob('*.py')))
     script = 'step2_compute_and_evaluate.py' if stage == 'step2' else 'step3_neutralize_ic.py'
@@ -26,11 +30,13 @@ def run_signature(stage, processed, horizons, backend, factor_names, extra_input
         code.update(source.relative_to(project).as_posix().encode('utf-8'))
         code.update(source.read_bytes())
     core_digest = code.hexdigest()
+    if stage == 'step3':
+        neutral_source = project / 'src/data/neutral_cache.py'
+        if neutral_source.is_file():
+            code.update(neutral_source.read_bytes())
     code.update((project / 'scripts' / script).read_bytes())
     inputs = []
-    paths = [Path(processed) / name for name in ('panel.npz', 'dates.npy')]
-    if stage == 'step3':
-        paths.append(Path(processed) / 'stocks.npy')
+    paths = [Path(processed) / name for name in ('panel.npz', 'dates.npy', 'stocks.npy')]
     paths.extend(Path(path) for path in extra_inputs)
     for path in paths:
         stat = path.stat()
@@ -50,6 +56,8 @@ def run_signature(stage, processed, horizons, backend, factor_names, extra_input
                 'device': description.get('device'),
                 'numpy': np.__version__, 'pandas': pd.__version__,
                 'factors': sorted(factor_names)}
+    if stage == 'step3' and raw_cache_fingerprint is not None:
+        identity['raw_cache_fingerprint'] = raw_cache_fingerprint
     fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode('utf-8')).hexdigest()
     return {'fingerprint': fingerprint, 'identity': identity}
 

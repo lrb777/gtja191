@@ -21,6 +21,7 @@ DDB_PASSWORD = os.environ.get("DDB_PASSWORD", _local_settings.get("DDB_PASSWORD"
 DDB_DATABASE = "dfs://d1_day"
 DDB_STOCK_TABLE = "stock_daily"
 DDB_INDEX_TABLE = "index_daily"
+DDB_FLAGS_TABLE = "stock_flags"
 
 # === 数据参数 ===
 DATA_START = "2014-01-01"
@@ -59,6 +60,6 @@ SMA_DEFAULT_N = 10
 SMA_DEFAULT_M = 2
 
 # === 回测参数 ===
-PREDICTION_HORIZONS = (5, 10)  # IC预测周期（日）
+PREDICTION_HORIZONS = (5,)  # 仅保留五日 IC
 PREDICTION_HORIZON = PREDICTION_HORIZONS[0]  # 单周期调用的默认值，兼容旧导入
 TRANSACTION_COST = 0.003  # 单边0.3%

@@ -1,0 +1,7 @@
+# Python 3.11 + Goldminer compatibility profile.
+# Use: python -m pip install -c constraints-tslib-py311.txt numpy pandas pyarrow
+# Constraints restrict versions; they do not install optional packages.
+numpy==1.26.4
+pandas==1.5.3
+pyarrow==19.0.1
+gm==3.0.192

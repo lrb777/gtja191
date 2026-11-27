@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -325,9 +326,12 @@ def test_main_settles_suspension_and_saves_same_policy_for_positive_negative_fac
     monkeypatch.setattr(step4, "REBALANCE_DAYS", 5)
     monkeypatch.setattr(step4, "SELECTED_FACTORS", ["alpha42", "alpha132"])
     monkeypatch.setattr(step4, "POSITIVE_IC", ["alpha42"])
-    functions = {"alpha42": lambda **data: score.copy(),
-                 "alpha132": lambda **data: -score.copy()}
-    monkeypatch.setattr(step4, "get_alpha_func", lambda name: functions[name])
+    factors = {"alpha42": score.copy(), "alpha132": -score.copy()}
+    cache = SimpleNamespace(path=processed / "neutral_cache",
+                            metadata={"fingerprint": "synthetic-neutral-cache"},
+                            load_factor=lambda name: factors[name])
+    monkeypatch.setattr(step4, "open_neutral_cache", lambda *args, **kwargs: cache)
+    monkeypatch.setattr(step4, "get_alpha_func", lambda name: pytest.fail("Raw factors must not be recomputed"))
     step4.main()
 
     results = json.loads((step4.OUTPUT / "backtest_results.json").read_text(encoding="utf-8"))

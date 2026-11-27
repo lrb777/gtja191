@@ -1,0 +1,5 @@
+# Optional Lasso research dependencies; validated with Python 3.11/NumPy 1.26.
+# python -m pip install -c constraints-tslib-py311.txt -r requirements-lasso.txt
+scikit-learn==1.7.2
+joblib==1.5.2
+threadpoolctl==3.6.0

@@ -23,13 +23,13 @@ from pathlib import Path
 from gm import api as gm
 
 
-STRATEGY_ID = "00511e0d-d1af-11f1-bf2c-c4efbbe4d835"
+STRATEGY_ID = "cfb5661b-e86e-11f1-bb90-60189562a247"
 TOKEN = os.environ.get("GM_TOKEN", "")
 _local_settings_path = Path(__file__).with_name("local_settings.json")
 if not TOKEN and _local_settings_path.is_file():
     TOKEN = json.loads(_local_settings_path.read_text(encoding="utf-8-sig")).get("GM_TOKEN", "")
-SIGNALS_DIR = "output/goldminer_multifactor/signals_5y_top200"
-PROJECT_ROOT = ""
+SIGNALS_DIR = r"output\goldminer_multifactor\signals_rotate_top5_corr1_aligned_top400_iclinear"
+PROJECT_ROOT = r"E:\gtja191"
 MAX_SIGNAL_PERIODS = None  # None=全部；改成 2 可只跑前两期
 SIGNAL_INITIAL_CASH = 50_000_000
 INVESTED_FRACTION = 0.99
@@ -186,13 +186,93 @@ def signal_folder():
     return matches[0]
 
 
+def _share_count(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return int(number) if math.isfinite(number) and number >= 0 and number.is_integer() else None
+
+
+def stock_sellable_volume(position):
+    """Backtest T+1 sellable shares, excluding outstanding sell-order freezes.
+
+    available includes available_today. available_now is live-only and can be
+    a default zero in backtests, so it is deliberately not used here.
+    """
+    total = _share_count(position.get("volume"))
+    if not total:
+        return 0
+    limits = [total]
+    available = _share_count(position.get("available"))
+    available_today = _share_count(position.get("available_today"))
+    if available is not None and available_today is not None:
+        limits.append(available - available_today)
+    today = _share_count(position.get("volume_today"))
+    frozen = _share_count(position.get("order_frozen"))
+    frozen_today = _share_count(position.get("order_frozen_today"))
+    if all(value is not None for value in (today, frozen, frozen_today)):
+        limits.append(total - today - max(0, frozen - frozen_today))
+    return max(0, min(limits)) if len(limits) > 1 else 0
+
+
+def _log_sell_quantities(day, symbol, total, sellable, position):
+    if sellable < total:
+        print(f"{day}: 卖出数量 {symbol} 持仓{total}，可卖{sellable}，保留{total - sellable}"
+              f"（available={position.get('available')}，available_today={position.get('available_today')}，"
+              f"volume_today={position.get('volume_today')}，order_frozen={position.get('order_frozen')}）",
+              flush=True)
+
+
 def snapshot(ctx):
     account = ctx.account()
-    holdings = {p["symbol"]: int(p["volume"]) for p in account.positions()
-                if p["volume"] > 0}
-    return {"holdings": holdings,
+    positions = {p["symbol"]: dict(p) for p in account.positions()
+                 if (_share_count(p.get("volume")) or 0) > 0}
+    holdings = {symbol: int(p["volume"]) for symbol, p in positions.items()}
+    sellable = {symbol: stock_sellable_volume(p) for symbol, p in positions.items()}
+    return {"holdings": holdings, "sellable_holdings": sellable,
+            "position_quantities": positions,
             "available": float(account.cash["available"]),
             "balance": float(account.cash["balance"])}
+
+
+def load_flags(path):
+    path = Path(path)
+    if not path.is_file():
+        return {}
+    result = {}
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            packed = (int(row["is_suspended"])
+                      | (int(row["is_st"]) << 1)
+                      | (int(row["limit_status"]) << 2)
+                      | (int(row["is_open_limit"]) << 6))
+            bucket = result.get(row["date"])
+            if bucket is None:
+                bucket = {}
+                result[row["date"]] = bucket
+            bucket[row["symbol"]] = packed
+    return result
+
+
+def entry_tradable(flags, day, symbol):
+    if not flags:
+        return True  # old signals without flags
+    row = flags.get(day, {}).get(symbol)
+    if row is None:
+        return False
+    return not (row & 1 or (row >> 1) & 1 or (row >> 6) & 1)
+
+
+def exit_tradable(flags, day, symbol):
+    if not flags:
+        return True  # old signals without flags
+    row = flags.get(day, {}).get(symbol)
+    if row is None:
+        return False
+    return not (row & 1) and ((row >> 2) & 15) not in (5, 6)
 
 
 def init(context):
@@ -200,13 +280,17 @@ def init(context):
         raise RuntimeError("此脚本只允许掘金回测模式")
     if not SIGNALS_DIR:
         raise ValueError("请设置 SIGNALS_DIR")
-    days, cycles = load_signal_cycles(signal_folder(), MAX_SIGNAL_PERIODS)
+    folder = signal_folder()
+    days, cycles = load_signal_cycles(folder, MAX_SIGNAL_PERIODS)
+    context.entry_flags = load_flags(folder / "entry_flags.csv")
+    context.exit_flags = load_flags(folder / "exit_flags.csv")
     context.probe_cycles = cycles
     context.probe_calendar = days
     context.signal_days = {c["signal"]: c for c in cycles}
     context.entry_days = {c["entry"]: c for c in cycles}
     context.exit_days = {c["exit"]: c for c in cycles}
     context.signal_targets = {}
+    context._submitted_close_days = set()
 
     gm.subscribe(symbols=CLOCK, frequency="1d", count=0, wait_group=False)
     gm.schedule(schedule_func=submit_open, date_rule="1d", time_rule="09:30:00")
@@ -260,7 +344,7 @@ def issue(ctx, cycle, leg, symbol, volume, limit=None):
         )
         if not orders:
             print(f"{ctx.now.strftime('%Y-%m-%d')}: 委托未返回 {symbol}", flush=True)
-        return bool(orders)
+        return any(int(order.get("status", 0)) not in (5, 8, 12) for order in (orders or []))
     except Exception as exc:
         print(f"{ctx.now.strftime('%Y-%m-%d')}: 下单异常 {symbol} {type(exc).__name__}", flush=True)
         return False
@@ -304,7 +388,13 @@ def submit_signal_buys(ctx, cycle, before):
     opens = quote_prices(cycle["entry"], selected, "open")
     per_stock = max(0.0, before["available"]) * INVESTED_FRACTION / cycle["target_count"]
     planned = []
+    filtered = 0
     for symbol in selected:
+        # Special-status filter comes first: it must apply even when there is
+        # no usable open price for that symbol.
+        if not entry_tradable(getattr(ctx, "entry_flags", {}), cycle["entry"], symbol):
+            filtered += 1
+            continue
         if symbol not in opens:
             continue
         quantity = share_quantity(symbol, per_stock, opens[symbol])
@@ -312,13 +402,48 @@ def submit_signal_buys(ctx, cycle, before):
             planned.append((symbol, quantity, opens[symbol]))
     print("{}: 开盘价批量买入{}只, 单票目标金额{:,.0f}元".format(
         cycle["entry"], len(planned), per_stock), flush=True)
+    if filtered:
+        print(f"{cycle['entry']}: 入场过滤{filtered}只（ST/停牌/开盘涨跌停/无flags）", flush=True)
     for symbol, quantity, price in planned:
         issue(ctx, cycle, "entry", symbol, quantity, limit=price)
 
 
-def submit_signal_exits(ctx, cycle, holdings):
+def submit_signal_exits(ctx, cycle, holdings, sellable_holdings=None, position_quantities=None):
+    if sellable_holdings is None:
+        before = snapshot(ctx)
+        sellable_holdings = before["sellable_holdings"]
+        position_quantities = before["position_quantities"]
+    position_quantities = position_quantities or {}
+    attempted = 0
+    skipped = []
+    missing = 0
+    blocked = 0
+    unavailable = 0
+    flags = getattr(ctx, "exit_flags", {})
+    day_flags = flags.get(cycle["exit"], {})
     for symbol, volume in holdings.items():
-        issue(ctx, cycle, "exit", symbol, volume)
+        if symbol not in day_flags:
+            missing += 1
+            skipped.append(symbol)
+            continue
+        if not exit_tradable(flags, cycle["exit"], symbol):
+            blocked += 1
+            skipped.append(symbol)
+            continue
+        quantity = min(volume, sellable_holdings.get(symbol, 0))
+        _log_sell_quantities(cycle["exit"], symbol, volume, quantity,
+                             position_quantities.get(symbol, {}))
+        if quantity <= 0:
+            unavailable += 1
+            skipped.append(symbol)
+            continue
+        # Sell the entire sellable quantity, including legitimate odd lots.
+        if issue(ctx, cycle, "exit", symbol, quantity):
+            attempted += 1
+    if skipped:
+        print(f"{cycle['exit']}: 跳过卖出{len(skipped)}只"
+              f"（停牌/跌停{blocked}，无flags{missing}，无可卖数量{unavailable}）", flush=True)
+    return attempted, skipped
 
 
 def submit_close_sells(ctx):
@@ -326,11 +451,18 @@ def submit_close_sells(ctx):
     cycle = ctx.exit_days.get(day)
     if not cycle:
         return
-    holdings = snapshot(ctx)["holdings"]
+    submitted_days = getattr(ctx, "_submitted_close_days", set())
+    if day in submitted_days:
+        return
+    before = snapshot(ctx)
+    holdings = before["holdings"]
     if not holdings:
         return
-    print(f"{day}: 收盘清仓{len(holdings)}只", flush=True)
-    submit_signal_exits(ctx, cycle, holdings)
+    ctx._submitted_close_days = submitted_days
+    submitted_days.add(day)
+    attempted, skipped = submit_signal_exits(
+        ctx, cycle, holdings, before["sellable_holdings"], before["position_quantities"])
+    print(f"{day}: 收盘卖出委托{attempted}只", flush=True)
 
 
 def on_bar(context, bars):

@@ -1,197 +1,121 @@
 # coding=utf-8
-"""
-Step2: 191因子计算 + 三段两频IC分析（5日、10日）
-
-优化：
-1. 从真实报价预计算前瞻收益（所有因子共享）
-2. 在因子和收益的共同有限样本上使用并列平均排名
-3. 每个频率只算一次IC，再按时间段切分统计（6次→2次）
-"""
-import sys, os, time, warnings, json
+"""Step2: cache raw factors, raw 5-day IC and daily sample coverage."""
+import json
 from pathlib import Path
-warnings.filterwarnings('ignore')
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np
-import pandas as pd
-from config.settings import DATA_PROCESSED, OUTPUT, PREDICTION_HORIZONS
-from src.data.panel_utils import build_forward_returns, daily_rank_ic, evaluation_masks
+from config.settings import DATA_PROCESSED, DATA_RAW, OUTPUT, PREDICTION_HORIZONS
 from src.execution import ComputingBackend, backend_arguments
+from src.factors.registry import get_all_alpha_funcs
+from src.data.ic_reporting import compute_ic_stats, summarize_ic, summary_frame
+from src.data.panel_utils import build_forward_returns, evaluation_masks, signal_eligibility
+from src.data.raw_cache import RawFactorCache
 from src.data.result_store import ResultStore
 from src.data.run_resume import run_signature, load_resume
 
-from src.factors.alpha_001_050 import *
-from src.factors.alpha_051_100 import *
-from src.factors.alpha_101_150 import *
-from src.factors.alpha_151_191 import *
 
-
-def get_all_alpha_funcs():
-    funcs = {}
-    for name in sorted(globals().keys()):
-        if name.startswith('alpha') and callable(globals()[name]):
-            funcs[name] = globals()[name]
-    return funcs
-
-
-
-
-
-
-def compute_ic_stats(ic_arr):
-    if len(ic_arr) < 10:
-        return {'ic_mean': 0, 'ic_std': 0, 'ic_ir': 0, 't_value': 0, 'win_rate': 0, 'n': 0}
-    ic_mean = ic_arr.mean()
-    ic_std = ic_arr.std()
-    ic_ir = ic_mean / ic_std if ic_std > 0 else 0
-    t_val = ic_mean / (ic_std / np.sqrt(len(ic_arr))) if ic_std > 0 and len(ic_arr) > 1 else 0
-    win_rate = (ic_arr > 0).mean() if ic_mean > 0 else (ic_arr < 0).mean()
-    return {
-        'ic_mean': float(ic_mean),
-        'ic_std': float(ic_std),
-        'ic_ir': float(ic_ir),
-        't_value': float(t_val),
-        'win_rate': float(win_rate),
-        'n': int(len(ic_arr)),
-    }
+def raw_coverage(factor, eligible, forward_returns, horizons):
+    finite = np.isfinite(factor)
+    return np.column_stack([
+        finite.sum(axis=1), np.isnan(factor).sum(axis=1),
+        np.isposinf(factor).sum(axis=1), np.isneginf(factor).sum(axis=1),
+        (finite & eligible).sum(axis=1),
+        *[(finite & np.isfinite(forward_returns[h])).sum(axis=1) for h in horizons],
+    ]).astype(np.int32)
 
 
 def main():
-    args = backend_arguments('191因子计算与5日/10日IC分析')
+    args = backend_arguments('Step2：原始因子值、原始五日IC及逐日覆盖统计')
     backend = ComputingBackend(args.backend, args.device)
-    print('计算后端: ' + json.dumps(backend.describe(), ensure_ascii=False), flush=True)
     output = Path(args.output_dir).expanduser().resolve() if getattr(args, 'output_dir', None) else OUTPUT
-    all_funcs = get_all_alpha_funcs()
-    metadata = run_signature('step2', DATA_PROCESSED, PREDICTION_HORIZONS, backend, all_funcs)
-    resume_path = getattr(args, 'resume', None)
-    restored = load_resume(resume_path, metadata, all_funcs)
-    metadata['resumed_from'] = str(resume_path) if resume_path else None
+    funcs = get_all_alpha_funcs()
+    horizons = tuple(PREDICTION_HORIZONS)
+    metadata = run_signature('step2', DATA_PROCESSED, horizons, backend, funcs)
+    resume = getattr(args, 'resume', None)
+    load_resume(resume, metadata, funcs)
+    metadata.update(factor_representation='raw_factor', resumed_from=str(resume) if resume else None)
     store = ResultStore(output, 'step2', metadata)
-    if restored:
-        print(f'恢复已完成因子: {len(restored)} 个，跳过重复计算。', flush=True)
-    print("加载面板数据...", flush=True)
-    panel = np.load(DATA_PROCESSED / "panel.npz")
-    dates = np.load(DATA_PROCESSED / "dates.npy", allow_pickle=True)
-    T, N = panel["close"].shape
-    print(f"  T={T}, N={N}", flush=True)
-
-    data = {k: panel[k] for k in panel.files}
-    if run_signature('step2', DATA_PROCESSED, PREDICTION_HORIZONS, backend, all_funcs)['fingerprint'] != metadata['fingerprint']:
-        raise RuntimeError('面板在加载期间发生变化，请停止其他写入后重新运行。')
-    seg_masks = evaluation_masks(dates)
-
-    horizons = PREDICTION_HORIZONS
-    print("预计算真实报价前瞻收益（t+1开盘 -> t+h收盘）...", flush=True)
-    fwd_rets = {}
-    for h in horizons:
-        fwd_rets[h] = build_forward_returns(data, h, dates=dates)
-        print(f"  h={h} done", flush=True)
-
-    print("\n计算191因子 + IC...", flush=True)
-    print(f"  共 {len(all_funcs)} 个因子", flush=True)
-
+    dates = np.load(DATA_PROCESSED / 'dates.npy', allow_pickle=True)
+    stocks = np.load(DATA_PROCESSED / 'stocks.npy', allow_pickle=True)
+    shape = (len(dates), len(stocks))
+    cache = RawFactorCache(DATA_PROCESSED, metadata, shape, horizons)
+    masks = evaluation_masks(dates)
+    print('原始因子与原始IC；本步骤不做中性化。', flush=True)
+    print('计算后端: ' + json.dumps(backend.describe(), ensure_ascii=False), flush=True)
+    print(f'原始缓存: {cache.path}', flush=True)
+    print('原始矩阵保留NaN/Inf供诊断；IC只使用共同有限样本。', flush=True)
+    data = returns = eligible = None
     results = {}
-    n_ok = 0
-    n_fail = 0
-    t_start = time.time()
-
-    for i, (name, func) in enumerate(all_funcs.items()):
-        if name in restored:
-            record = restored[name]
-            results[name] = record['stats']
-            n_ok += record['status'] == 'ok'
-            n_fail += record['status'] != 'ok'
-            store.save_factor(name, record['stats'], status=record['status'], error=record.get('error'))
-            continue
-        t0 = time.time()
-        status, error, fatal_error = 'ok', None, None
-        try:
-            factor = backend.factor(func, data)
-            dt_factor = time.time() - t0
-
-            if factor.shape != (T, N) or np.all(np.isnan(factor)):
-                results[name] = {}
-                n_fail += 1
-                status, error = 'invalid', '因子形状错误或全部为NaN'
-                print(f'  SKIP: {name} {error}', flush=True)
-            else:
-                results[name] = {}
-                for h in horizons:
-                    ic_arr = backend.daily_rank_ic(factor, fwd_rets[h])
-                    for seg_name, seg_mask in seg_masks.items():
-                        seg_ic = ic_arr[seg_mask]
-                        seg_ic = seg_ic[np.isfinite(seg_ic)]
-                        key = f"{seg_name}_h{h}"
-                        results[name][key] = compute_ic_stats(seg_ic)
-                n_ok += 1
-            dt_total = time.time() - t0
-            if dt_total > 10:
-                print(f"  SLOW: {name} {dt_total:.1f}s (factor={dt_factor:.1f}s)", flush=True)
-        except Exception as e:
-            results[name] = {}
-            n_fail += 1
-            status, error = 'error', f'{type(e).__name__}: {e}'
-            print(f"  ERROR: {name} {e}", flush=True)
-            if backend.name == 'cuda':
-                fatal_error = e
-
-        # Persistence failures must escape the factor-computation exception
-        # handler: stop now rather than silently losing more completed work.
-        store.save_factor(name, results[name], status=status, error=error)
-        if fatal_error is not None:
-            raise fatal_error
-
-        if (i + 1) % 20 == 0:
-            elapsed = time.time() - t_start
-            eta = elapsed / (i + 1) * len(all_funcs)
-            print(f"  进度: {i+1}/{len(all_funcs)} (ok={n_ok}, fail={n_fail}) elapsed={elapsed:.0f}s eta={eta:.0f}s", flush=True)
-        elif (i + 1) % 5 == 0:
-            elapsed = time.time() - t_start
-            print(f"  [{i+1}/{len(all_funcs)}] {name} {time.time()-t0:.1f}s elapsed={elapsed:.0f}s", flush=True)
-
-    print(f"\n完成: ok={n_ok}, fail={n_fail}, 耗时={time.time()-t_start:.0f}s", flush=True)
-
-    for h in horizons:
-        full_key = f'full_h{h}'
-        print(f"\n=== IC汇总（全期_{h}日，按|IC|降序前20）===", flush=True)
-        sorted_factors = sorted(results.items(),
-                               key=lambda x: abs(x[1].get(full_key, {}).get('ic_mean', 0)),
-                               reverse=True)
-        print(f"{'因子':>10s} | {f'15-20_h{h}':>10s} {f'21-26_h{h}':>10s} {full_key:>10s}")
-        print("-" * 50)
-        for name, segs in sorted_factors[:20]:
-            ic1 = segs.get(f'2015-2020_h{h}', {}).get('ic_mean', 0)
-            ic2 = segs.get(f'2021-2026_h{h}', {}).get('ic_mean', 0)
-            ic_full = segs.get(full_key, {}).get('ic_mean', 0)
-            print(f"{name:>10s} | {ic1:>+10.4f} {ic2:>+10.4f} {ic_full:>+10.4f}")
-
-        print(f"\n=== 总体统计（全期_{h}日）===", flush=True)
-        ic_means = [v.get(full_key, {}).get('ic_mean', 0) for v in results.values()]
-        t_vals = [abs(v.get(full_key, {}).get('t_value', 0)) for v in results.values()]
-        print(f"因子总数: {len(results)}")
-        print(f"|IC|>0.02: {sum(1 for x in ic_means if abs(x) > 0.02)}")
-        print(f"|t|>2: {sum(1 for x in t_vals if x > 2)}")
-
-    rows = []
-    for name, segs in results.items():
-        row = {'factor': name}
-        for seg_name in seg_masks:
-            for h in horizons:
-                key = f"{seg_name}_h{h}"
-                s = segs.get(key, {})
-                row[f'{key}_ic'] = s.get('ic_mean', 0)
-                row[f'{key}_ir'] = s.get('ic_ir', 0)
-                row[f'{key}_t'] = s.get('t_value', 0)
-                row[f'{key}_win'] = s.get('win_rate', 0)
-                row[f'{key}_n'] = s.get('n', 0)
-        rows.append(row)
-    saved = store.finalize(results, pd.DataFrame(rows), backend.describe(),
-                           'ic_results_3x3.json', 'factor_summary_3x3.csv')
-    print(f"IC结果已保存: {saved['json']}", flush=True)
-    print(f"汇总已保存: {saved['csv']}", flush=True)
+    n_ok = n_fail = n_cached = 0
+    started = time.time()
+    for index, (name, func) in enumerate(funcs.items(), 1):
+        cached = cache.load(name)
+        if cached is not None:
+            status, error = cached['status'], cached.get('error')
+            ic, coverage = cached['ic'], cached.get('coverage')
+            n_cached += 1
+        else:
+            if data is None:
+                print('加载因子输入和真实报价收益...', flush=True)
+                with np.load(DATA_PROCESSED / 'panel.npz') as panel:
+                    data = {key: panel[key] for key in panel.files}
+                if data['close'].shape != shape:
+                    raise ValueError('股票/日期轴与面板不一致，请重新运行Step1。')
+                returns = {h: build_forward_returns(data, h, dates=dates) for h in horizons}
+                eligible = signal_eligibility(data)
+                if run_signature('step2', DATA_PROCESSED, horizons, backend, funcs)['fingerprint'] != metadata['fingerprint']:
+                    raise RuntimeError('加载期间输入或代码变化，请停止其他写入后重跑。')
+            status, error, fatal_error = 'ok', None, None
+            raw = ic = coverage = None
+            try:
+                raw = backend.factor(func, data)
+                if raw.shape != shape:
+                    status, error, raw = 'invalid', '原始因子形状错误', None
+                else:
+                    coverage = raw_coverage(raw, eligible, returns, horizons)
+                    if not np.isfinite(raw).any():
+                        status, error = 'invalid', '原始因子没有有限值'
+                        ic = np.full((shape[0], len(horizons)), np.nan)
+                    else:
+                        ic = np.column_stack([backend.daily_rank_ic(raw, returns[h]) for h in horizons])
+            except Exception as exc:
+                status, error = 'error', f'{type(exc).__name__}: {exc}'
+                raw = ic = coverage = None
+                if backend.name == 'cuda':
+                    fatal_error = exc
+            cache.save(name, raw, ic, status=status, error=error, coverage=coverage)
+            raw = None
+            if fatal_error is not None:
+                store.save_factor(name, {}, status=status, error=error)
+                raise fatal_error
+        stats = summarize_ic(ic, horizons, masks) if status == 'ok' and ic is not None else {}
+        results[name] = stats
+        store.save_factor(name, stats, status=status, error=error)
+        n_ok += status == 'ok'
+        n_fail += status != 'ok'
+        if coverage is not None:
+            finite_days = int((coverage[:, 0] > 0).sum())
+            valid_ic = [int(np.isfinite(ic[:, column]).sum()) for column in range(len(horizons))]
+            print(f'  [{index}/{len(funcs)}] {name}: {status}; '
+                  f'原始有值日期={finite_days}/{shape[0]}, 完整覆盖日期={int((coverage[:, 0] == shape[1]).sum())}, '
+                  f'有效IC日数{horizons}={valid_ic}', flush=True)
+        else:
+            print(f'  [{index}/{len(funcs)}] {name}: {status} {error}', flush=True)
+    if run_signature('step2', DATA_PROCESSED, horizons, backend, funcs)['fingerprint'] != metadata['fingerprint']:
+        raise RuntimeError('计算期间输入或代码变化，原始缓存未发布。')
+    cache.finalize(dates)
+    saved = store.finalize(results, summary_frame(results, horizons, masks, 'raw_factor'),
+                           backend.describe(), 'ic_results_raw.json', 'factor_summary_raw.csv')
+    print(f'完成: ok={n_ok}, fail={n_fail}, cache={n_cached}, 耗时={time.time()-started:.0f}s', flush=True)
+    print(f"原始IC: {saved['csv']}", flush=True)
+    print(f'原始值与覆盖统计: {cache.path}', flush=True)
+    print('中性化请单独运行 scripts/step3_neutralize_ic.py。', flush=True)
+    return cache
 
 
-
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

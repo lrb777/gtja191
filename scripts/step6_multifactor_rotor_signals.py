@@ -8,8 +8,8 @@ Step6: 多因子轮动信号生成
 
 信号输出到 output/goldminer_multifactor/signals/
 
-首个轮动周期: 用2015-2020样本内5日IC选最优因子
-后续周期: 用过去N个交易日（默认732，约3年）的5日Rank IC均值选最优因子
+所有轮动周期: 用过去N个交易日（默认732，约3年）的中性化5日Rank IC均值选最优因子。
+选股值和IC来自同一批行业/市值中性化缓存，方向仍取2016-2020样本内IC。
 """
 import sys, os, time, warnings, json, hashlib, csv, argparse
 from pathlib import Path
@@ -18,7 +18,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import numpy as np
 import pandas as pd
-from config.settings import DATA_PROCESSED, OUTPUT
+from config.settings import DATA_PROCESSED, DATA_RAW, OUTPUT, PREDICTION_HORIZONS
+from src.data.neutral_cache import open_neutral_cache
 
 from src.factors.alpha_001_050 import *
 from src.factors.alpha_051_100 import *
@@ -43,24 +44,6 @@ BACKTEST_START = "2021-01-01"
 BACKTEST_END = "2026-08-31"
 IC_LOOKBACK = 732       # 约3年
 IC_SAMPLE_STEP = 5      # IC采样间隔，加速计算
-
-
-def compute_rank_ic(factor_row, ret_row):
-    """单日截面Rank IC"""
-    mask = ~(np.isnan(factor_row) | np.isnan(ret_row))
-    nv = mask.sum()
-    if nv < 20:
-        return np.nan
-    fv = factor_row[mask]
-    rv = ret_row[mask]
-    fr = fv.argsort().argsort().astype(np.float64)
-    rr = rv.argsort().argsort().astype(np.float64)
-    fr -= fr.mean()
-    rr -= rr.mean()
-    den = np.sqrt(np.dot(fr, fr) * np.dot(rr, rr))
-    if den > 0:
-        return np.dot(fr, rr) / den
-    return np.nan
 
 
 def select_top_n(factor_row, n, positive=True, eligible=None):
@@ -111,20 +94,11 @@ def main():
 
     # 加载面板
     print("\n加载面板数据...", flush=True)
-    panel = np.load(DATA_PROCESSED / "panel.npz")
     dates = np.load(DATA_PROCESSED / "dates.npy", allow_pickle=True)
     stocks = np.load(DATA_PROCESSED / "stocks.npy", allow_pickle=True).astype(str)
     eligible = np.array([not symbol.endswith(".BJ") for symbol in stocks], dtype=bool)
-    T, N = panel["close"].shape
+    T, N = len(dates), len(stocks)
     print(f"  T={T}, N={N}，剔除北交所后可用股票={int(eligible.sum())}", flush=True)
-
-    close = panel["close"]
-    open_ = panel["open"]
-    data = {k: panel[k] for k in panel.files}
-
-    # 5日前瞻收益（t+1开盘 -> t+5收盘）
-    fwd_ret = np.full_like(close, np.nan)
-    fwd_ret[:-HOLDING_DAYS] = close[HOLDING_DAYS:] / open_[1:-HOLDING_DAYS + 1] - 1
 
     # 回测区间
     date_arr = pd.to_datetime(dates)
@@ -141,41 +115,22 @@ def main():
     rotor_boundaries_set = set(rotor_boundaries)
     print(f"  轮动周期数: {len(rotor_boundaries)}", flush=True)
 
-    # 加载预计算的因子值（分文件存储）
-    factor_dir = DATA_PROCESSED / "factor_all"
-    if not factor_dir.exists():
-        print(f"\n错误: {factor_dir} 不存在，请先运行 scripts/step5_precompute_factors.py", flush=True)
-        return
-    print("\n加载预计算因子值...", flush=True)
-    factor_files = list(factor_dir.glob("*.npy"))
-    available_factors = [f.stem for f in factor_files]
-    print(f"  可用因子: {len(available_factors)} 个", flush=True)
-
+    # Only complete, compatible neutralized batches can supply both IC and scores.
     all_funcs = get_all_alpha_funcs()
-    # 只保留有预计算值的因子
-    all_funcs = {k: v for k, v in all_funcs.items() if k in available_factors}
-    print(f"  因子池: {len(all_funcs)} 个", flush=True)
-
-    # 读取预计算的每日IC
-    import json
-    daily_ic_path = factor_dir / "daily_ic.npy"
-    ic_columns_path = factor_dir / "daily_ic_columns.json"
-    sample_ic_path = factor_dir / "sample_ic.json"
-
-    if daily_ic_path.exists() and ic_columns_path.exists() and sample_ic_path.exists():
-        print("加载预计算的每日IC...", flush=True)
-        daily_ic = np.load(daily_ic_path)  # (T, n_factors)
-        with open(ic_columns_path, 'r') as f:
-            ic_columns = json.load(f)
-        with open(sample_ic_path, 'r') as f:
-            ic_results = json.load(f)
-        ic_col_idx = {name: i for i, name in enumerate(ic_columns)}
-        factor_directions = {k: v > 0 for k, v in ic_results.items()}
-        print(f"  每日IC矩阵: {daily_ic.shape}", flush=True)
-        print(f"  因子方向来源: sample_ic.json（仅用于多空方向，选因子用滚动窗口）", flush=True)
-    else:
-        print("\n错误: 缺少预计算的IC文件，请先运行 step5_precompute_factors.py", flush=True)
-        return
+    cache = open_neutral_cache(DATA_PROCESSED, DATA_RAW, all_funcs, PREDICTION_HORIZONS)
+    factor_dir = cache.path
+    daily_ic = np.load(cache.load_artifact('daily_ic.npy'))
+    with cache.load_artifact('daily_ic_columns.json').open(encoding='utf-8') as handle:
+        ic_columns = json.load(handle)
+    with cache.load_artifact('sample_ic.json').open(encoding='utf-8') as handle:
+        ic_results = json.load(handle)
+    all_funcs = {name: all_funcs[name] for name in ic_columns}
+    factor_directions = {name: value > 0 for name, value in ic_results.items()}
+    if daily_ic.shape != (T, len(ic_columns)) or not ic_columns:
+        raise ValueError('中性化IC缓存形状错误或没有可选因子，请重新运行Step2。')
+    print(f'中性化因子缓存: {cache.path}', flush=True)
+    print(f'因子池: {len(all_funcs)}；五日采样IC矩阵: {daily_ic.shape}', flush=True)
+    print('方向来源: 中性化sample_ic.json；选因子用原设定的滚动窗口。', flush=True)
 
     # 生成信号
     print("\n生成多因子轮动信号...", flush=True)
@@ -215,7 +170,7 @@ def main():
 
         # 获取当前因子值（只在因子切换时加载）
         if cached_factor_name != current_factor:
-            current_factor_values = np.load(factor_dir / f"{current_factor}.npy")
+            current_factor_values = cache.load_factor(current_factor)
             cached_factor_name = current_factor
 
         positive = factor_directions[current_factor]
@@ -285,13 +240,15 @@ def main():
         'schema_version': 1,
         'created_at_utc': pd.Timestamp.now(tz='UTC').isoformat(),
         'factor': 'multifactor_rotor',
+        'factor_representation': 'industry_size_ols_residual',
+        'factor_cache_fingerprint': cache.metadata['fingerprint'],
         'universe': '沪深A股（剔除北交所）',
         'exclude_exchanges': ['BJSE'],
         'factor_pool_size': len(all_funcs),
         'rotor_period_days': ROTOR_PERIOD,
         'ic_lookback_days': ic_lookback,
         'ic_sample_step': IC_SAMPLE_STEP,
-        'ic_metric': '5日Rank IC均值',
+        'ic_metric': '中性化因子的5日Rank IC均值',
         'first_factor': rotor_log[0]['selected_factor'],
         'holding_period_days': HOLDING_DAYS,
         'rebalance_days': HOLDING_DAYS,
@@ -317,7 +274,7 @@ def main():
             'candidates': f'剔除北交所后，每期按因子值选前{CANDIDATE_N}只候选，回测取前{TOP_N}只目标',
             'weights': f'每只权重1/{TOP_N}',
             'calendar': '信号t，t+1开盘买；t+5收盘后调仓；每5市场日一条信号',
-            'first_period': '用2015-2020样本内5日IC选首个因子',
+            'first_period': '与后续周期相同，使用指定回看窗口内的五日采样IC均值',
         },
         'files': {name: {'sha256': sha256_file(out_dir / name), 'rows': count}
                   for name, count in (('schedules.csv', len(schedules)),

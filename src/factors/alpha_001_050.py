@@ -140,7 +140,8 @@ def alpha17(open, high, low, close, vol, amount, vwap, **kw):
     # [B] RANK((VWAP - MAX(VWAP, 15)))^DELTA(CLOSE, 5)
     # MAX(VWAP,15) → TSMAX(VWAP,15) 滚动
     inner = vwap - TSMAX(vwap, 15)
-    return RANK(inner) ** DELTA(close, 5)
+    with np.errstate(divide='ignore', over='ignore', invalid='ignore'):
+        return RANK(inner) ** DELTA(close, 5)
 
 
 def alpha18(open, high, low, close, vol, amount, vwap, **kw):

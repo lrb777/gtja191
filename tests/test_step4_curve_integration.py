@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -33,7 +34,11 @@ def test_main_saves_exact_period_returns_and_calls_benchmark_report(tmp_path, mo
     monkeypatch.setattr(step4, 'REBALANCE_DAYS', 5)
     monkeypatch.setattr(step4, 'SELECTED_FACTORS', ['alpha42'])
     monkeypatch.setattr(step4, 'POSITIVE_IC', ['alpha42'])
-    monkeypatch.setattr(step4, 'get_alpha_func', lambda name: lambda **data: score.copy())
+    cache = SimpleNamespace(path=processed / 'neutral_cache',
+                            metadata={'fingerprint': 'synthetic-neutral-cache'},
+                            load_factor=lambda name: score.copy())
+    monkeypatch.setattr(step4, 'open_neutral_cache', lambda *args, **kwargs: cache)
+    monkeypatch.setattr(step4, 'get_alpha_func', lambda name: pytest.fail('Raw factor must not be recomputed'))
     captured = {}
 
     def export(results, report_dates, index_open, index_close, output, **kwargs):
@@ -49,6 +54,8 @@ def test_main_saves_exact_period_returns_and_calls_benchmark_report(tmp_path, mo
     assert result['holding_period_days'] == result['rebalance_days'] == 5
     assert result['factor_selection']['mode'] == 'fixed_list'
     assert result['factor_selection']['automatic_reselection'] is False
+    assert result['factor_representation'] == 'industry_size_ols_residual'
+    assert result['factor_cache']['fingerprint'] == 'synthetic-neutral-cache'
     returns = np.asarray(result['group_period_returns'])
     expected = np.array([np.mean(group / 10000.) for group in np.array_split(np.arange(stocks), 5)])
     assert returns.shape == (12, 5)
@@ -97,9 +104,12 @@ def test_actual_ten_day_main_uses_t_plus_one_open_to_t_plus_ten_close(
     monkeypatch.setattr(step4, 'OUTPUT', tmp_path / 'output-ten-day')
     monkeypatch.setattr(step4, 'SELECTED_FACTORS', ['alpha42', 'alpha70'])
     monkeypatch.setattr(step4, 'POSITIVE_IC', ['alpha42'])
-    functions = {'alpha42': lambda **data: score.copy(),
-                 'alpha70': lambda **data: -score.copy()}
-    monkeypatch.setattr(step4, 'get_alpha_func', lambda name: functions[name])
+    factors = {'alpha42': score.copy(), 'alpha70': -score.copy()}
+    cache = SimpleNamespace(path=processed / 'neutral_cache',
+                            metadata={'fingerprint': 'synthetic-neutral-cache'},
+                            load_factor=lambda name: factors[name])
+    monkeypatch.setattr(step4, 'open_neutral_cache', lambda *args, **kwargs: cache)
+    monkeypatch.setattr(step4, 'get_alpha_func', lambda name: pytest.fail('Raw factor must not be recomputed'))
     captured = {}
 
     def export(results, report_dates, index_open, index_close, output, **kwargs):
@@ -124,6 +134,7 @@ def test_actual_ten_day_main_uses_t_plus_one_open_to_t_plus_ten_close(
         assert result['holding_period_days'] == result['rebalance_days'] == 10
         assert result['factor_selection']['mode'] == 'fixed_list'
         assert result['positive_ic'] is (name == 'alpha42')
+        assert result['factor_representation'] == 'industry_size_ols_residual'
         assert result['total_periods'] == 12
         assert result['missing_diagnostics']['rebalance_indices'] == signals
         assert result['missing_diagnostics']['group_sizes'] == [[21, 21, 21, 20, 20]] * 12
